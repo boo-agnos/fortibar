@@ -1558,7 +1558,8 @@ mod tests {
         assert_eq!(route_clash(line), Some("vpn.example.com:443"));
         assert_eq!(route_clash("10.1.0.0 already goes through en0, so this VPN can't reach it"), Some(""));
         assert_eq!(route_clash("split tunnel, 3 routes"), None);
-        assert_eq!(route_clash("10.1.0.0 now goes through ppp1 (the tunnel that had it closed)"), None);
+        assert_eq!(route_clash("10.1.0.0/16 moved here from ppp0 (this VPN connected later)"), None);
+        assert_eq!(route_clash("10.1.0.0/16 now goes through ppp1"), None);
     }
 
     #[test]

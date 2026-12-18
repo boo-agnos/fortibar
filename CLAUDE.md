@@ -54,22 +54,34 @@ so any number can be connected together. The helper writes DNS to
 `State:/Network/Service/fortibar-<pid>/DNS` and clears keys whose helper
 is gone. It only uses DNS servers routed through its own pppN.
 
-Shared routes: each helper records `<gateway host:port> <pppN>` in
-`/var/run/fortibar/<pid>` (removed on exit, stale ones cleared on start).
-When a pushed route fails with `add net …: gateway pppN: File exists`, the
-helper looks up which tunnel holds it:
+Shared routes: each helper records `<gateway host:port> <pppN> <started>`
+and then its pushed routes (`a.b.c.d/len`) in `/var/run/fortibar/<pid>`
+(removed on exit, stale ones cleared on start). VPNs on one gateway are
+often pushed the same routes, but the kernel keeps one route per
+destination, and the gateway doesn't always let every account through: a
+server two accounts on one gateway were both pushed answered through only
+one of them (seen 2026-12-18). So the VPN connected last gets them: every
+2s each helper's `route_watch` reads the ppp routes (`ppp_routes`, from
+netstat) and the records, and takes each of its routes that it's the newest
+same-gateway owner of (`ROUTE_OWNER_AWK`), moving it from the older tunnel
+or adding it when nobody has it. When the newest closes, the next newest
+takes them back. It checks the exact route (address and length), not
+`route get`: a broad pushed range like 172.16/12 on another tunnel would
+otherwise look like the route was still there.
 
-- another FortiBar tunnel to the same gateway: it watches the route and
-  moves it to its own pppN if that tunnel closes;
-- anything else (a VPN on another gateway, another VPN client, the LAN): it
-  leaves it and prints "Routes: … so this VPN can't reach it", which the app
-  turns into one notification per connect (`on_route_line`).
+A pushed route that fails with "File exists" and is held by anything else
+(a VPN on another gateway, another VPN client, the LAN) is left alone and
+reported as "Routes: … so this VPN can't reach it", which the app turns
+into one notification per connect (`on_route_line`). openfortivpn on macOS
+deletes every route it pushed on exit, even ones whose add failed, so it
+can take such a route from the other VPN; that VPN's watcher re-adds it.
+The watcher is stopped first when the helper stops (`on_stop`), or it
+would re-add the routes its own openfortivpn is deleting.
 
 The route to the gateway itself also fails with "File exists" for a second
 VPN on that gateway, but goes via the LAN router, so the "gateway ppp" match
 skips it. Watching it would loop the tunnel's own traffic into itself once
-the first tunnel deleted it on exit (openfortivpn on macOS doesn't notice
-its add failed, so it always deletes the route).
+the first tunnel deleted it on exit.
 
 Full tunnel: once the tunnel is up the helper looks up 0.0.0.0/1 and
 128.0.0.0/1 (`route -n get -net … -netmask 128.0.0.0`); if both go through
@@ -83,14 +95,18 @@ another; it doesn't block. Full-tunnel VPNs, and VPNs with overlapping
 internal ranges, still can't be combined.
 
 The helper runs under macOS's bash 3.2: with `set -u`, `${arr[*]}` of an
-empty array is "unbound" and kills the script (or the output reader).
+empty array is "unbound" and kills the script (or the output reader), and
+there are no associative arrays (hence awk for route ownership).
 
 Windows: each tunnel gets its own wintun adapter (`--interface=FortiBar-<id
 prefix>`); openconnect would otherwise name it after the gateway. Untested.
 
-Tested with a stubbed helper (fake openfortivpn output, stub route/scutil):
-same-gateway takeover, other-gateway clash, full-tunnel detection. Not yet
-with two real tunnels on one gateway.
+Tested with a stubbed helper (fake openfortivpn, stub route/netstat/scutil
+over a shared routing table): the newest same-gateway VPN takes shared
+routes, the older one takes them back when it closes (also under a broad
+range on a third tunnel), other-gateway clash left and re-added, full-tunnel
+detection. With real tunnels (2026-12-18, older code): four VPNs at once,
+three on one gateway; disconnecting one moved its shared routes to another.
 
 ## Security review (2026-11-13)
 
