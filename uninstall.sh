@@ -19,6 +19,8 @@ printf 'list State:/Network/Service/fortibar.*/DNS\n' | scutil |
 	awk '/subKey/ {print $NF}' | grep -E '^State:/Network/Service/fortibar(-[0-9]+)?/DNS$' |
 	while read -r key; do printf 'remove %s\n' "$key" | sudo scutil; done
 sudo rm -rf /var/run/fortibar
+# Gateway names the helpers pinned in /etc/hosts.
+grep -qE ' # fortibar-[0-9]+$' /etc/hosts && sudo sed -i '' -E '/ # fortibar-[0-9]+$/d' /etc/hosts
 sudo rm -f /etc/sudoers.d/fortibar
 sudo rm -rf /usr/local/libexec/fortibar "$ROOT/vendor/bin"
 # VPN list, Microsoft session cookies and log.

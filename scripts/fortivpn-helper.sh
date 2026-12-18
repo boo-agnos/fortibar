@@ -205,6 +205,27 @@ clear_dns() {
 	killall -HUP mDNSResponder 2>/dev/null
 }
 
+# Once this tunnel's split DNS is in, the gateway's own name can fall under
+# one of its domains (vpn.example.com under example.com), and the internal
+# server answers with an internal address. A second VPN to that gateway then
+# can't reach it: its sign-in page stays blank and openfortivpn can't connect.
+# So pin the gateway's name to the public address we connected to, in
+# /etc/hosts, for as long as this tunnel is up. Each helper tags its own line.
+HOSTS=/etc/hosts
+pin_gateway() {
+	local host="${GW%:*}" ip="$1"
+	[[ "$host" =~ ^[0-9.]+$ ]] && return
+	[[ "$ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return
+	printf '%s %s # fortibar-%s\n' "$ip" "$host" "$$" >>"$HOSTS"
+	echo "DNS: $host stays at $ip while this tunnel is up"
+}
+# $1: the helper pid whose lines go.
+unpin_gateway() {
+	[[ "$1" =~ ^[0-9]+$ ]] || return
+	grep -q " # fortibar-$1\$" "$HOSTS" 2>/dev/null || return
+	sed -i '' "/ # fortibar-$1\$/d" "$HOSTS"
+}
+
 # Everything comes from the command line; an empty --config stops openfortivpn
 # looking for a config file under the sysconfdir it was built with.
 ARGS+=(--config= --set-dns=0 --pppd-use-peerdns=0)
@@ -228,6 +249,7 @@ cleanup() {
 	[[ -n "$WATCH_PID" ]] && kill "$WATCH_PID" 2>/dev/null
 	# The route watcher, started from the output reader below.
 	[[ -f "$WORK/routes.pid" ]] && kill "$(<"$WORK/routes.pid")" 2>/dev/null
+	unpin_gateway "$$"
 	clear_dns >/dev/null 2>&1
 	rm -f "$STATE_DIR/$$"
 	rm -rf "$WORK"
@@ -253,6 +275,9 @@ clear_stale() {
 		[[ -f "$f" && "$pid" =~ ^[0-9]+$ ]] || continue
 		ps -p "$pid" -o command= 2>/dev/null | grep -q fortivpn-helper || rm -f "$f"
 	done
+	while read -r pid; do
+		ps -p "$pid" -o command= 2>/dev/null | grep -q fortivpn-helper || unpin_gateway "$pid"
+	done < <(sed -n 's/.* # fortibar-\([0-9][0-9]*\)$/\1/p' "$HOSTS" | sort -u)
 }
 clear_stale >/dev/null 2>&1
 mkdir -p -m 755 "$STATE_DIR"
@@ -274,7 +299,7 @@ OFV_PID=$!
 (
 	# Keep handling DNS even if the app went away and stdout is closed.
 	trap '' PIPE
-	addresses="" iface="" d="" mask="" routes=0 full=0 seen=" "
+	addresses="" iface="" d="" mask="" routes=0 full=0 seen=" " gw_ip=""
 	shared=()
 	while IFS= read -r line; do
 		echo "$line" 2>/dev/null
@@ -308,6 +333,12 @@ OFV_PID=$!
 				d="${d%%:*}"
 				routes=$((routes + 1))
 				[[ "$d" == 0.0.0.0 || "$d" == 128.0.0.0 ]] && full=1 ;;
+			# The route to the gateway itself, through the LAN router:
+			# "add host 203.0.113.5: gateway 192.168.1.1".
+			"add host "*": gateway "*)
+				d="${line#add host }"
+				d="${d%%:*}"
+				[[ -z "$gw_ip" ]] && gw_ip="$d" ;;
 			*"Tunnel is up and running."*)
 				[[ -n "$iface" ]] && printf '%s %s\n' "$GW" "$iface" >"$STATE_DIR/$$"
 				# With no pushed routes, openfortivpn makes the tunnel the default route.
@@ -316,6 +347,7 @@ OFV_PID=$!
 				else
 					echo "Routes: split tunnel, $routes routes"
 				fi
+				[[ -n "$gw_ip" ]] && pin_gateway "$gw_ip"
 				[[ -n "$addresses" ]] && set_dns "$addresses" "$iface"
 				if [[ -n "$iface" && ${#shared[@]} -gt 0 ]]; then
 					shared_routes "$iface" "${shared[@]}" &
