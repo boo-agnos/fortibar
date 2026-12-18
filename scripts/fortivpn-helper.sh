@@ -15,6 +15,14 @@
 #          then held open while the tunnel should stay up: EOF (the app
 #          disconnecting, quitting or crashing) takes the tunnel down.
 #
+# Several helpers can run at once, one per VPN. Each keeps its own split-DNS
+# key (fortibar-<pid>) and records its gateway and ppp interface in
+# /var/run/fortibar/<pid>, so it can tell whose route it ran into.
+#
+# Lines starting "Routes: " are read by the app: "full tunnel" / "split
+# tunnel" once the tunnel is up, and "… so this VPN can't reach it" for a
+# pushed route that another VPN or network already has.
+#
 # setup.sh installs this root-owned next to the openfortivpn binary in
 # /usr/local/libexec/fortibar and adds a sudoers rule for exactly this path.
 
@@ -26,6 +34,8 @@ OFV="$DIR/openfortivpn"
 # One resolver per helper, so several tunnels can each wire in their own DNS.
 DNS_PREFIX="State:/Network/Service/fortibar"
 DNS_KEY="$DNS_PREFIX-$$/DNS"
+# Root-owned, like /var/run itself, so only helpers can write records there.
+STATE_DIR=/var/run/fortibar
 
 GW="${1:-}"
 CERT="${2:-}"
@@ -87,16 +97,19 @@ mkfifo "$FIFO"
 # Runs once the tunnel is up, so the gateway's routes are in place.
 set_dns() {
 	# "Got addresses: [10.1.2.3], ns [10.0.0.1, 10.0.0.2], ns_suffix [a.local;b.local]"
-	local line="$1" ns suffix all="" servers="" domains="" s d
+	# $2: this tunnel's interface (e.g. ppp1).
+	local line="$1" iface="$2" ns suffix all="" servers="" domains="" s d via
 	ns="$(sed -n 's/.*ns \[\([^]]*\)\].*/\1/p' <<<"$line")"
 	suffix="$(sed -n 's/.*ns_suffix \[\([^]]*\)\].*/\1/p' <<<"$line")"
 	for s in ${ns//,/ }; do
 		[[ "$s" != "0.0.0.0" && "$s" =~ ^[0-9.]+$ ]] || continue
 		all="$all $s"
-		# Keep only servers reached through the tunnel. A public server the
+		# Keep only servers reached through this tunnel. A public server the
 		# gateway also lists (e.g. 8.8.8.8) can't know internal names, and
-		# its NXDOMAIN could win over the real answer.
-		if [[ "$(route -n get "$s" 2>/dev/null | awk '/interface:/ {print $2}')" == ppp* ]]; then
+		# its NXDOMAIN could win over the real answer. With several VPNs up,
+		# one routed into another VPN's tunnel isn't ours either.
+		via="$(route -n get "$s" 2>/dev/null | awk '/interface:/ {print $2}')"
+		if [[ -n "$iface" && "$via" == "$iface" ]] || [[ -z "$iface" && "$via" == ppp* ]]; then
 			servers="$servers $s"
 		fi
 	done
@@ -126,21 +139,51 @@ set_dns() {
 	killall -HUP mDNSResponder 2>/dev/null
 }
 
-# Routes the gateway pushed that another tunnel already had ("File exists"),
-# so the kernel kept that tunnel's. Another VPN on the same gateway often
-# pushes the same shared ranges. If that tunnel closes, its routes go with
-# it, so this one adds them through its own interface. Runs until the tunnel
-# exits. Arguments: our interface, then the destinations.
-watch_shared_routes() {
-	local iface="$1" d mask cur entries=()
+# The gateway (host:port) of the running FortiBar tunnel on interface $1, or
+# nothing if none has it (another VPN client, or a helper that's gone).
+tunnel_gateway() {
+	local f pid gw ifc
+	for f in "$STATE_DIR"/*; do
+		pid="${f##*/}"
+		[[ -f "$f" && "$pid" =~ ^[0-9]+$ && "$pid" != "$$" ]] || continue
+		ps -p "$pid" -o command= 2>/dev/null | grep -q fortivpn-helper || continue
+		read -r gw ifc <"$f" || continue
+		[[ "$ifc" == "$1" ]] && { echo "$gw"; return; }
+	done
+}
+
+# Pushed routes openfortivpn couldn't add because a route to the same place
+# was already there ("File exists"). Arguments: our interface, then their
+# destinations.
+#
+# Only routes held by another FortiBar tunnel to this same gateway are
+# shared: two VPNs on one gateway often push the same ranges, and when the
+# tunnel holding them closes the routes go with it, so this one takes them
+# over. Any other clash (a VPN on another gateway, another VPN client, the
+# local network) is left alone and reported, since moving it would send one
+# network's traffic into another. Runs until the tunnel exits.
+shared_routes() {
+	local iface="$1" d mask cur gw entries=()
 	shift
 	for d in "$@"; do
-		# The kernel's existing route says what the mask was.
-		mask="$(route -n get "$d" 2>/dev/null | awk '/mask:/ {print $2}')"
-		[[ "$mask" =~ ^[0-9.]+$ ]] || mask=""
-		entries+=("$d/$mask")
+		cur="$(route -n get "$d" 2>/dev/null | awk '/interface:/ {print $2}')"
+		# The gateway listed the same route twice.
+		[[ "$cur" == "$iface" ]] && continue
+		gw=""
+		[[ "$cur" == ppp* ]] && gw="$(tunnel_gateway "$cur")"
+		if [[ -n "$gw" && "$gw" == "$GW" ]]; then
+			# The kernel's existing route says what the mask was.
+			mask="$(route -n get "$d" 2>/dev/null | awk '/mask:/ {print $2}')"
+			[[ "$mask" =~ ^[0-9.]+$ ]] || mask=""
+			entries+=("$d/$mask")
+		elif [[ -n "$gw" ]]; then
+			echo "Routes: $d already goes through another VPN (gateway $gw), so this VPN can't reach it"
+		else
+			echo "Routes: $d already goes through ${cur:-another route}, so this VPN can't reach it"
+		fi
 	done
-	echo "Routes: watching ${#entries[@]} that were already in place, in case the tunnel that has them closes"
+	(( ${#entries[@]} )) || return
+	echo "Routes: sharing ${#entries[@]} with another tunnel to this gateway; they move here if it closes"
 	while sleep 5 && kill -0 "$OFV_PID" 2>/dev/null; do
 		for d in "${entries[@]}"; do
 			mask="${d#*/}"
@@ -183,16 +226,20 @@ on_stop() {
 # tunnel it points into.
 cleanup() {
 	[[ -n "$WATCH_PID" ]] && kill "$WATCH_PID" 2>/dev/null
+	# The route watcher, started from the output reader below.
+	[[ -f "$WORK/routes.pid" ]] && kill "$(<"$WORK/routes.pid")" 2>/dev/null
 	clear_dns >/dev/null 2>&1
+	rm -f "$STATE_DIR/$$"
 	rm -rf "$WORK"
 }
 trap on_stop TERM INT HUP
 trap cleanup EXIT
 
-# Resolvers left behind by helpers that were killed outright: the one older
-# builds used, and any whose helper is no longer running.
-clear_stale_dns() {
-	local key pid
+# Resolvers and tunnel records left behind by helpers that were killed
+# outright: the resolver older builds used, and any whose helper is no
+# longer running.
+clear_stale() {
+	local key pid f
 	printf 'remove %s/DNS\n' "$DNS_PREFIX" | scutil
 	while read -r key; do
 		pid="${key#"$DNS_PREFIX"-}"
@@ -201,8 +248,14 @@ clear_stale_dns() {
 		ps -p "$pid" -o command= 2>/dev/null | grep -q fortivpn-helper && continue
 		printf 'remove %s\n' "$key" | scutil
 	done < <(printf 'list %s-[0-9]*/DNS\n' "$DNS_PREFIX" | scutil | awk '{print $NF}')
+	for f in "$STATE_DIR"/*; do
+		pid="${f##*/}"
+		[[ -f "$f" && "$pid" =~ ^[0-9]+$ ]] || continue
+		ps -p "$pid" -o command= 2>/dev/null | grep -q fortivpn-helper || rm -f "$f"
+	done
 }
-clear_stale_dns >/dev/null 2>&1
+clear_stale >/dev/null 2>&1
+mkdir -p -m 755 "$STATE_DIR"
 
 # The app holds our stdin open while it wants the tunnel up. EOF means it
 # disconnected, quit or crashed: stop, rather than leave a tunnel running
@@ -221,7 +274,7 @@ OFV_PID=$!
 (
 	# Keep handling DNS even if the app went away and stdout is closed.
 	trap '' PIPE
-	addresses="" iface="" d=""
+	addresses="" iface="" d="" mask="" routes=0 full=0 seen=" "
 	shared=()
 	while IFS= read -r line; do
 		echo "$line" 2>/dev/null
@@ -229,14 +282,38 @@ OFV_PID=$!
 			*"Got addresses:"*) addresses="$line" ;;
 			*"Interface ppp"*" is UP."*)
 				iface="$(sed -n 's/.*Interface \(ppp[0-9]*\) is UP.*/\1/p' <<<"$line")" ;;
-			# /sbin/route, run by openfortivpn: "add net 10.1.2.0: gateway ppp1: File exists"
-			"add net "*": File exists" | "add host "*": File exists")
+			# Each route the gateway pushes: "Registering route 10.1.2.0/255.255.255.0 via …".
+			# A /0 or /1 sends everything (or half the internet) through the tunnel.
+			*"Registering route "*)
+				routes=$((routes + 1))
+				mask="$(sed -n 's/.*Registering route [0-9.]*\/\([0-9.]*\) .*/\1/p' <<<"$line")"
+				[[ "$mask" == 0.0.0.0 || "$mask" == 128.0.0.0 ]] && full=1 ;;
+			# /sbin/route, run by openfortivpn for a pushed route through our
+			# interface: "add net 10.1.2.0: gateway ppp1: File exists". (Its
+			# route to the gateway itself goes via the LAN router, so the
+			# "gateway ppp" part leaves that one out.)
+			"add net "*": gateway ppp"*": File exists" | "add host "*": gateway ppp"*": File exists")
 				d="${line#add * }"
 				d="${d%%:*}"
-				[[ "$d" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ && " ${shared[*]} " != *" $d "* ]] && shared+=("$d") ;;
+				# A string, not "${shared[*]}": macOS bash 3.2 calls an empty
+				# array unbound under set -u, which would end this reader.
+				if [[ "$d" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ && "$seen" != *" $d "* ]]; then
+					shared+=("$d")
+					seen="$seen$d "
+				fi ;;
 			*"Tunnel is up and running."*)
-				[[ -n "$addresses" ]] && set_dns "$addresses"
-				[[ -n "$iface" && ${#shared[@]} -gt 0 ]] && watch_shared_routes "$iface" "${shared[@]}" & ;;
+				[[ -n "$iface" ]] && printf '%s %s\n' "$GW" "$iface" >"$STATE_DIR/$$"
+				# With no pushed routes, openfortivpn makes the tunnel the default route.
+				if (( routes == 0 || full )); then
+					echo "Routes: full tunnel: all traffic goes through ${iface:-the tunnel}"
+				else
+					echo "Routes: split tunnel, $routes routes"
+				fi
+				[[ -n "$addresses" ]] && set_dns "$addresses" "$iface"
+				if [[ -n "$iface" && ${#shared[@]} -gt 0 ]]; then
+					shared_routes "$iface" "${shared[@]}" &
+					echo $! >"$WORK/routes.pid"
+				fi ;;
 		esac
 	done <"$FIFO"
 ) &

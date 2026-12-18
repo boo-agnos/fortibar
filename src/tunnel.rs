@@ -56,6 +56,9 @@ fn command(vpn: &Vpn, auth: &Auth) -> Command {
         Auth::Cookie(_) => cmd.arg("--cookie-on-stdin"),
         Auth::Password { username, .. } => cmd.arg(format!("--user={username}")).arg("--passwd-on-stdin"),
     };
+    // Its own adapter per VPN. openconnect would otherwise name it after the
+    // gateway, so two VPNs on one gateway couldn't be up together.
+    cmd.arg(format!("--interface=FortiBar-{}", &vpn.id[..8.min(vpn.id.len())]));
     cmd.arg("--non-inter")
         .arg("--script")
         .arg(program.with_file_name("vpnc-script-win.js"))

@@ -52,10 +52,40 @@ giving up after 10 attempts.
 Each VPN has its own `Conn` in `main.rs` (phase, tunnel, reconnect state),
 so any number can be connected together. The helper writes DNS to
 `State:/Network/Service/fortibar-<pid>/DNS` and clears keys whose helper
-is gone. When two VPNs on one gateway push the same split routes, the second
-gets "File exists"; the helper watches those routes and moves them to its own
-pppN if the first tunnel goes down. Full-tunnel VPNs, and VPNs with
-overlapping internal ranges, still can't be combined.
+is gone. It only uses DNS servers routed through its own pppN.
+
+Shared routes: each helper records `<gateway host:port> <pppN>` in
+`/var/run/fortibar/<pid>` (removed on exit, stale ones cleared on start).
+When a pushed route fails with `add net …: gateway pppN: File exists`, the
+helper looks up which tunnel holds it:
+
+- another FortiBar tunnel to the same gateway: it watches the route and
+  moves it to its own pppN if that tunnel closes;
+- anything else (a VPN on another gateway, another VPN client, the LAN): it
+  leaves it and prints "Routes: … so this VPN can't reach it", which the app
+  turns into one notification per connect (`on_route_line`).
+
+The route to the gateway itself also fails with "File exists" for a second
+VPN on that gateway, but goes via the LAN router, so the "gateway ppp" match
+skips it. Watching it would loop the tunnel's own traffic into itself once
+the first tunnel deleted it on exit (openfortivpn on macOS doesn't notice
+its add failed, so it always deletes the route).
+
+Full tunnel: the helper prints "Routes: full tunnel" (no pushed routes, or a
+/0 or /1) or "Routes: split tunnel". The app stores it as `Vpn::full_tunnel`
+and notifies (`warn_full_tunnel`) when a full-tunnel VPN is combined with
+another; it doesn't block. Full-tunnel VPNs, and VPNs with overlapping
+internal ranges, still can't be combined.
+
+The helper runs under macOS's bash 3.2: with `set -u`, `${arr[*]}` of an
+empty array is "unbound" and kills the script (or the output reader).
+
+Windows: each tunnel gets its own wintun adapter (`--interface=FortiBar-<id
+prefix>`); openconnect would otherwise name it after the gateway. Untested.
+
+Tested with a stubbed helper (fake openfortivpn output, stub route/scutil):
+same-gateway takeover, other-gateway clash, full-tunnel detection. Not yet
+with two real tunnels on one gateway.
 
 ## Security review (2026-11-13)
 

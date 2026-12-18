@@ -129,6 +129,9 @@ struct Conn {
     retries: u32,
     reconnect_token: u64,
     connected_at: Option<Instant>,
+    /// Already told the user that some of this tunnel's routes belong to
+    /// another VPN or network.
+    routes_warned: bool,
 }
 
 impl Conn {
@@ -147,6 +150,7 @@ impl Conn {
             retries: 0,
             reconnect_token: 0,
             connected_at: None,
+            routes_warned: false,
         }
     }
 }
@@ -551,7 +555,25 @@ impl App {
             }
             None => {}
         }
+        self.warn_full_tunnel(&id);
         self.start_auth(target, &id);
+    }
+
+    /// Warns (without stopping anything) when `id` is about to be up together
+    /// with another VPN and one of them is known to send all traffic through
+    /// its tunnel: they'd fight over the default route.
+    fn warn_full_tunnel(&mut self, id: &str) {
+        let others: Vec<&Vpn> = self.vpns.iter().filter(|v| v.id != id && self.conns.contains_key(&v.id)).collect();
+        let Some(vpn) = self.vpn(id) else { return };
+        let full = if vpn.full_tunnel { others.first().copied().map(|o| (vpn, o)) } else { None }
+            .or_else(|| others.iter().find(|o| o.full_tunnel).map(|o| (*o, vpn)));
+        let Some((full, other)) = full else { return };
+        let text = format!(
+            "{} sends all traffic through its tunnel, so {} may not work while both are connected.",
+            full.name, other.name
+        );
+        notify("These VPNs may not work together", &text);
+        self.push_log(id, format!("FortiBar: {text}"));
     }
 
     fn disconnect(&mut self, id: &str) {
@@ -969,6 +991,7 @@ impl App {
             self.errors.remove(&id);
             self.refresh();
         }
+        self.on_route_line(&id, &line);
         let c = self.conn(&id);
         if line.contains("a password is required") || line.contains("a terminal is required") {
             c.sudo_failed = true;
@@ -987,6 +1010,39 @@ impl App {
             }
         }
         self.push_log(&id, line);
+    }
+
+    /// The helper's "Routes: …" lines (macOS): whether the VPN is full tunnel,
+    /// and pushed routes another VPN or network already has.
+    fn on_route_line(&mut self, id: &str, line: &str) {
+        let Some(rest) = line.strip_prefix("Routes: ") else { return };
+        let full = rest.starts_with("full tunnel");
+        if full || rest.starts_with("split tunnel") {
+            let Some(vpn) = self.vpns.iter_mut().find(|v| v.id == id) else { return };
+            if vpn.full_tunnel == full {
+                return;
+            }
+            vpn.full_tunnel = full;
+            self.save_vpns();
+            // Newly found out: connect only warned if it already knew.
+            if full {
+                self.warn_full_tunnel(id);
+            }
+            return;
+        }
+        let Some(gateway) = route_clash(rest) else { return };
+        if std::mem::replace(&mut self.conn(id).routes_warned, true) {
+            return;
+        }
+        let other = self
+            .vpns
+            .iter()
+            .find(|v| v.id != id && self.conns.contains_key(&v.id) && v.host_port() == gateway)
+            .map_or_else(|| "another VPN or your network".to_string(), |v| v.name.clone());
+        notify(
+            &format!("Part of {} is unreachable", self.vpn_name(id)),
+            &format!("{other} already routes some of its addresses. Show Log lists them."),
+        );
     }
 
     fn on_tunnel_exit(&mut self, target: &Target, session: u64, code: Option<i32>) {
@@ -1173,7 +1229,7 @@ impl App {
             return show_error("The keep-alive host must be an IP address or hostname, e.g. 10.1.2.3.");
         };
 
-        let vpn = Vpn {
+        let mut vpn = Vpn {
             id: editing.unwrap_or_else(config::new_id),
             name,
             description: s("description"),
@@ -1186,9 +1242,15 @@ impl App {
             dns_domains,
             keepalive_host,
             auto_reconnect: msg["auto_reconnect"].as_bool().unwrap_or(false),
+            full_tunnel: false,
         };
         match self.vpns.iter_mut().find(|v| v.id == vpn.id) {
             Some(existing) => {
+                // Learned from the gateway, not set in the form; a different
+                // gateway has to show it again.
+                if existing.host == vpn.host && existing.port == vpn.port {
+                    vpn.full_tunnel = existing.full_tunnel;
+                }
                 // A saved password belongs to the old account / gateway.
                 if vpn.sso
                     || !vpn.save_login
@@ -1432,6 +1494,17 @@ fn center(window: &Window) {
     }
 }
 
+/// A helper line (after "Routes: ") saying a pushed route is already taken:
+/// Some(the other VPN's gateway), or Some("") when it isn't another FortiBar
+/// VPN (another VPN client, or the local network).
+fn route_clash(rest: &str) -> Option<&str> {
+    if !rest.ends_with("so this VPN can't reach it") {
+        return None;
+    }
+    // "10.1.0.0 already goes through another VPN (gateway vpn.example.com:443), so …"
+    Some(rest.split("(gateway ").nth(1).and_then(|g| g.split(')').next()).unwrap_or(""))
+}
+
 /// Where FortiGate sends the browser once SAML sign-in is done:
 /// http://127.0.0.1:8020/?id=… (or localhost). Matched exactly, so e.g.
 /// http://127.0.0.1:80200/ or http://127.0.0.1:8020@other.host/ isn't.
@@ -1478,6 +1551,15 @@ fn restore_session_cookies(vpn: &Vpn, webview: &WebView) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_route_clashes() {
+        let line = "10.1.0.0 already goes through another VPN (gateway vpn.example.com:443), so this VPN can't reach it";
+        assert_eq!(route_clash(line), Some("vpn.example.com:443"));
+        assert_eq!(route_clash("10.1.0.0 already goes through en0, so this VPN can't reach it"), Some(""));
+        assert_eq!(route_clash("split tunnel, 3 routes"), None);
+        assert_eq!(route_clash("10.1.0.0 now goes through ppp1 (the tunnel that had it closed)"), None);
+    }
 
     #[test]
     fn extracts_saml_id() {

@@ -11,7 +11,10 @@ VPNs without SSO log in with a username and password instead. Each VPN keeps its
 so several accounts work side by side, even on the same gateway.
 
 You can connect several VPNs at the same time. Tick each one in the menu;
-**Disconnect All** stops them together.
+**Disconnect All** stops them together. A VPN that sends all your traffic through
+itself (full tunnel), or two VPNs that use the same internal addresses, can't share
+the Mac: FortiBar warns when they're combined, or when part of a VPN is unreachable
+because another VPN already routes those addresses.
 
 ## macOS
 
