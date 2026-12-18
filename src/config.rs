@@ -146,6 +146,11 @@ pub struct Vpn {
     /// Reconnect by itself when the gateway or the network drops the tunnel.
     #[serde(default)]
     pub auto_reconnect: bool,
+    /// The gateway sent all traffic through the tunnel last time it
+    /// connected (macOS; the helper reports it). Such a VPN can't share the
+    /// Mac with another one, so FortiBar warns when they're combined.
+    #[serde(default)]
+    pub full_tunnel: bool,
 }
 
 fn yes() -> bool {
@@ -433,6 +438,7 @@ mod tests {
             dns_domains: Vec::new(),
             keepalive_host: String::new(),
             auto_reconnect: false,
+            full_tunnel: false,
         };
         let b = Vpn { id: new_id(), ..a.clone() };
         assert_eq!(a.id.len(), 32);

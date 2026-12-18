@@ -18,11 +18,12 @@ use tao::event_loop::EventLoopProxy;
 
 pub enum Command {
     Status,
-    /// A VPN name or id.
+    /// A VPN name or id. VPNs already connected stay connected.
     Connect(String),
-    Disconnect,
-    /// The last this many log lines.
-    Logs(usize),
+    /// One VPN (name or id), or all of them.
+    Disconnect(Option<String>),
+    /// The last this many log lines, of one VPN or all of them.
+    Logs(usize, Option<String>),
 }
 
 pub const MAX_LOG_LINES: usize = 500;
@@ -133,10 +134,10 @@ fn run(req: &Value, proxy: &EventLoopProxy<UserEvent>) -> Value {
     let command = match req["cmd"].as_str() {
         Some("status") => Command::Status,
         Some("connect") => Command::Connect(req["vpn"].as_str().unwrap_or("").trim().to_string()),
-        Some("disconnect") => Command::Disconnect,
+        Some("disconnect") => Command::Disconnect(vpn_arg(req)),
         Some("logs") => {
             let n = req["lines"].as_u64().unwrap_or(100).min(MAX_LOG_LINES as u64);
-            Command::Logs(n as usize)
+            Command::Logs(n as usize, vpn_arg(req))
         }
         _ => return json!({ "error": "unknown command" }),
     };
@@ -152,6 +153,11 @@ fn run(req: &Value, proxy: &EventLoopProxy<UserEvent>) -> Value {
             "error": "FortiBar didn't answer. It's probably waiting for the user to answer one of its dialogs."
         })
     })
+}
+
+/// The optional "vpn" field: absent or empty means every VPN.
+fn vpn_arg(req: &Value) -> Option<String> {
+    req["vpn"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from)
 }
 
 #[cfg(test)]

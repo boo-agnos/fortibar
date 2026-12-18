@@ -18,8 +18,9 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 
 const INSTRUCTIONS: &str = "FortiBar is the user's FortiGate SSL-VPN client. Call get_status first: it \
-lists the configured VPNs and the current connection. Only one VPN is connected at a time; connecting \
-to another switches over. Connecting may open a FortiBar window where the user has to sign in \
+lists the configured VPNs and which are connected. Several VPNs can be connected at once; connecting \
+to one leaves the others up, unless the user turned that off (multiple_vpns is false in get_status), \
+in which case connecting to one disconnects the others. Connecting may open a FortiBar window where the user has to sign in \
 (Microsoft SSO) or type a password. When a result says it's waiting for the user, tell them to finish \
 signing in rather than retrying.";
 
@@ -110,16 +111,16 @@ fn tools() -> Value {
         {
             "name": "get_status",
             "title": "Get VPN status",
-            "description": "Shows whether a VPN is connected (and which), whether FortiBar is waiting for the user \
-                to sign in, the last error, and every configured VPN with its name, id and gateway.",
+            "description": "Shows which VPNs are connected, whether FortiBar is waiting for the user to sign in, \
+                and every configured VPN with its name, id, gateway, state and last error.",
             "inputSchema": { "type": "object", "properties": {} },
             "annotations": { "readOnlyHint": true, "openWorldHint": false },
         },
         {
             "name": "connect",
             "title": "Connect VPN",
-            "description": "Connects to a VPN, by name or id (see get_status). If another VPN is connected, it's \
-                disconnected first. Starts FortiBar if it isn't running. Waits until the tunnel is up, the attempt \
+            "description": "Connects to a VPN, by name or id (see get_status). VPNs already connected stay \
+                connected. Starts FortiBar if it isn't running. Waits until the tunnel is up, the attempt \
                 fails, or wait_seconds pass. Sign-in may need the user: FortiBar opens a window for the Microsoft \
                 login or the password when it can't sign in on its own.",
             "inputSchema": {
@@ -138,10 +139,12 @@ fn tools() -> Value {
         {
             "name": "disconnect",
             "title": "Disconnect VPN",
-            "description": "Disconnects the VPN, or cancels a sign-in in progress. Waits until it's down.",
+            "description": "Disconnects one VPN, or all of them when no vpn is given, or cancels a sign-in in \
+                progress. Waits until it's down.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "vpn": { "type": "string", "description": "The VPN's name or id. Leave out to disconnect all." },
                     "wait_seconds": {
                         "type": "integer", "minimum": 0, "maximum": 120,
                         "description": "How long to wait for the tunnel to close. Default 20."
@@ -153,12 +156,13 @@ fn tools() -> Value {
         {
             "name": "get_logs",
             "title": "Get VPN log",
-            "description": "Returns the tunnel's output (openfortivpn on macOS, openconnect on Windows) for the \
-                current or most recent connection attempt: gateway messages, assigned IP, routes, DNS and errors. \
-                It starts over with each connection.",
+            "description": "Returns the tunnel's output (openfortivpn on macOS, openconnect on Windows) for each \
+                VPN's current or most recent connection attempt: gateway messages, assigned IP, routes, DNS and \
+                errors. Each VPN's log starts over with each connection.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "vpn": { "type": "string", "description": "One VPN's name or id. Leave out for every VPN's log." },
                     "lines": {
                         "type": "integer", "minimum": 1, "maximum": 500,
                         "description": "How many of the most recent lines to return. Default 100."
@@ -220,18 +224,12 @@ fn connect(args: &Value) -> Result<String, String> {
     let mut status = r["status"].clone();
     let deadline = Instant::now() + wait;
     loop {
-        let state = status["state"].as_str().unwrap_or("");
-        let on = status["vpn"]["id"].as_str() == Some(target.as_str());
-        match state {
-            "connected" if on => return Ok(with_status(&summary(&status), &status)),
+        let vpn = vpn_status(&status, &target);
+        match vpn["state"].as_str().unwrap_or("") {
+            "connected" => return Ok(with_status(&summary(&status), &status)),
             "disconnected" => {
-                let why = status["last_error"].as_str().unwrap_or("The attempt was cancelled.");
+                let why = vpn["last_error"].as_str().unwrap_or("The attempt was cancelled.");
                 return Err(with_status(&format!("Couldn't connect to {target_name}. {why}"), &status));
-            }
-            "signing_in" | "connecting" | "connected" if !on => {
-                let other = status["vpn"]["name"].as_str().unwrap_or("another VPN");
-                let text = format!("FortiBar switched to {other} before {target_name} connected.");
-                return Err(with_status(&text, &status));
             }
             _ => {}
         }
@@ -248,15 +246,29 @@ fn connect(args: &Value) -> Result<String, String> {
     }
 }
 
+/// One VPN's entry in a status reply.
+fn vpn_status<'a>(status: &'a Value, id: &str) -> &'a Value {
+    status["vpns"].as_array().and_then(|v| v.iter().find(|v| v["id"] == id)).unwrap_or(&Value::Null)
+}
+
 fn disconnect(args: &Value) -> Result<String, String> {
     let wait = wait_seconds(args, 20, 120);
-    let mut status = match request(json!({ "cmd": "disconnect" })) {
+    let vpn = args["vpn"].as_str().unwrap_or("").trim();
+    let mut status = match request(json!({ "cmd": "disconnect", "vpn": vpn })) {
         Ok(r) => r["status"].clone(),
         Err(AppError::NotRunning) => return Ok(format!("{NOT_RUNNING} No VPN is connected through it.")),
         Err(e) => return Err(e.text()),
     };
+    // The one asked for (by id or name), or all of them.
+    let down = |status: &Value| match vpn.is_empty() {
+        true => status["state"] == "disconnected",
+        false => status["vpns"].as_array().into_iter().flatten().any(|v| {
+            (v["id"] == vpn || v["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(vpn)))
+                && v["state"] == "disconnected"
+        }),
+    };
     let deadline = Instant::now() + wait;
-    while status["state"] != "disconnected" {
+    while !down(&status) {
         if Instant::now() >= deadline {
             let text = format!("{} Call get_status to check again.", summary(&status));
             return Ok(with_status(&text, &status));
@@ -264,18 +276,19 @@ fn disconnect(args: &Value) -> Result<String, String> {
         std::thread::sleep(Duration::from_millis(500));
         match request(json!({ "cmd": "status" })) {
             Ok(r) => status = r["status"].clone(),
-            // FortiBar quitting takes the tunnel down with it.
+            // FortiBar quitting takes the tunnels down with it.
             Err(AppError::NotRunning) => return Ok(format!("Disconnected. {NOT_RUNNING}")),
             Err(AppError::Busy(_)) => {}
             Err(e) => return Err(e.text()),
         }
     }
-    Ok(with_status("Disconnected.", &status))
+    Ok(with_status(&format!("Disconnected. {}", summary(&status)), &status))
 }
 
 fn get_logs(args: &Value) -> Result<String, String> {
     let lines = args["lines"].as_u64().unwrap_or(100).clamp(1, 500);
-    let r = match request(json!({ "cmd": "logs", "lines": lines })) {
+    let vpn = args["vpn"].as_str().unwrap_or("").trim();
+    let r = match request(json!({ "cmd": "logs", "lines": lines, "vpn": vpn })) {
         Ok(r) => r,
         Err(AppError::NotRunning) => return Err(format!("{NOT_RUNNING} Its log only lives while it runs.")),
         Err(e) => return Err(e.text()),
@@ -293,19 +306,29 @@ fn wait_seconds(args: &Value, default: u64, max: u64) -> Duration {
 }
 
 fn summary(status: &Value) -> String {
-    let name = status["vpn"]["name"].as_str().unwrap_or("");
-    match status["state"].as_str().unwrap_or("") {
-        "connected" => format!("Connected to {name}."),
-        "signing_in" if status["waiting_for_user"] == true => format!(
-            "Signing in to {name}: a FortiBar window is waiting for the user to sign in. Ask them to finish it."
-        ),
-        "signing_in" => format!("Signing in to {name}…"),
-        "connecting" => format!("Connecting to {name}…"),
-        "disconnecting" => format!("Disconnecting from {name}…"),
-        _ => match status["last_error"].as_str() {
-            Some(e) => format!("Not connected. Last error: {e}"),
-            None => "Not connected.".to_string(),
-        },
+    let vpns = status["vpns"].as_array().cloned().unwrap_or_default();
+    let mut parts = Vec::new();
+    for v in &vpns {
+        let name = v["name"].as_str().unwrap_or("");
+        let part = match v["state"].as_str().unwrap_or("") {
+            "connected" => format!("Connected to {name}."),
+            "signing_in" if v["waiting_for_user"] == true => format!(
+                "Signing in to {name}: a FortiBar window is waiting for the user to sign in. Ask them to finish it."
+            ),
+            "signing_in" => format!("Signing in to {name}…"),
+            "connecting" => format!("Connecting to {name}…"),
+            "disconnecting" => format!("Disconnecting from {name}…"),
+            "reconnecting" => format!("Reconnecting to {name}…"),
+            _ => continue,
+        };
+        parts.push(part);
+    }
+    if !parts.is_empty() {
+        return parts.join(" ");
+    }
+    match status["last_error"].as_str() {
+        Some(e) => format!("Not connected. Last error: {e}"),
+        None => "Not connected.".to_string(),
     }
 }
 
@@ -423,12 +446,19 @@ mod tests {
 
     #[test]
     fn summarises_status() {
-        let s = json!({ "state": "connected", "vpn": { "id": "a", "name": "Office" } });
+        let s = json!({ "state": "connected", "vpns": [{ "id": "a", "name": "Office", "state": "connected" }] });
         assert_eq!(summary(&s), "Connected to Office.");
-        let s = json!({ "state": "signing_in", "vpn": { "name": "Office" }, "waiting_for_user": true });
-        assert!(summary(&s).contains("waiting for the user"));
-        let s = json!({ "state": "disconnected", "vpn": null, "last_error": "boom" });
+        let s = json!({ "state": "connected", "vpns": [
+            { "id": "a", "name": "Office", "state": "connected" },
+            { "id": "b", "name": "Lab", "state": "signing_in", "waiting_for_user": true },
+            { "id": "c", "name": "Home", "state": "disconnected" },
+        ] });
+        let text = summary(&s);
+        assert!(text.starts_with("Connected to Office. Signing in to Lab"), "{text}");
+        assert!(text.contains("waiting for the user") && !text.contains("Home"), "{text}");
+        let s = json!({ "state": "disconnected", "vpns": [{ "name": "Office", "state": "disconnected" }], "last_error": "boom" });
         assert_eq!(summary(&s), "Not connected. Last error: boom");
+        assert_eq!(vpn_status(&json!({ "vpns": [{ "id": "b", "state": "x" }] }), "b")["state"], "x");
     }
 
     #[test]

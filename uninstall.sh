@@ -13,7 +13,14 @@ for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
 	sleep 1
 done
 sudo pkill -KILL -f '/usr/local/libexec/fortibar/' 2>/dev/null
-printf 'remove State:/Network/Service/fortibar/DNS\n' | sudo scutil
+# Split-DNS entries: one per running helper (fortibar-<pid>), or the shared
+# one older builds used (fortibar). Then the helpers' tunnel records.
+printf 'list State:/Network/Service/fortibar.*/DNS\n' | scutil |
+	awk '/subKey/ {print $NF}' | grep -E '^State:/Network/Service/fortibar(-[0-9]+)?/DNS$' |
+	while read -r key; do printf 'remove %s\n' "$key" | sudo scutil; done
+sudo rm -rf /var/run/fortibar
+# Gateway names the helpers pinned in /etc/hosts.
+grep -qE ' # fortibar-[0-9]+$' /etc/hosts && sudo sed -i '' -E '/ # fortibar-[0-9]+$/d' /etc/hosts
 sudo rm -f /etc/sudoers.d/fortibar
 sudo rm -rf /usr/local/libexec/fortibar "$ROOT/vendor/bin"
 # VPN list, Microsoft session cookies and log.

@@ -47,12 +47,81 @@ Both are set in Edit VPN (`src/form.html`).
 Not tested yet: Windows (not built or run there), SSO VPNs reconnecting,
 giving up after 10 attempts.
 
-## Back burner
+## Several VPNs at once
 
-- Connecting to several VPNs at once. It needs a per-VPN DNS key in
-  `scripts/fortivpn-helper.sh` and per-VPN status/tunnel state in `main.rs`.
-  Full-tunnel VPNs, and VPNs with overlapping internal ranges, can't be
-  combined.
+Each VPN has its own `Conn` in `main.rs` (phase, tunnel, reconnect state),
+so any number can be connected together. The **Multiple VPNs at Once** menu
+item (on by default; off is the file `one-vpn-at-a-time` in the data folder,
+`several_wanted`) turns that off: `connect` then disconnects the others
+first, and the status JSON reports it as `multiple_vpns`. Turning it off
+leaves what's already connected. The helper writes DNS to
+`State:/Network/Service/fortibar-<pid>/DNS` and clears keys whose helper
+is gone. It only uses DNS servers routed through its own pppN.
+
+Shared routes: each helper records `<gateway host:port> <pppN> <started>`
+and then its pushed routes (`a.b.c.d/len`) in `/var/run/fortibar/<pid>`
+(removed on exit, stale ones cleared on start). VPNs on one gateway are
+often pushed the same routes, but the kernel keeps one route per
+destination, and the gateway doesn't always let every account through: a
+server two accounts on one gateway were both pushed answered through only
+one of them (seen 2026-12-18). So the VPN connected last gets them: every
+2s each helper's `route_watch` reads the ppp routes (`ppp_routes`, from
+netstat) and the records, and takes each of its routes that it's the newest
+same-gateway owner of (`ROUTE_OWNER_AWK`), moving it from the older tunnel
+or adding it when nobody has it. When the newest closes, the next newest
+takes them back. It checks the exact route (address and length), not
+`route get`: a broad pushed range like 172.16/12 on another tunnel would
+otherwise look like the route was still there.
+
+A pushed route that fails with "File exists" and is held by anything else
+(a VPN on another gateway, another VPN client, the LAN) is left alone and
+reported as "Routes: … so this VPN can't reach it", which the app turns
+into one notification per connect (`on_route_line`). openfortivpn on macOS
+deletes every route it pushed on exit, even ones whose add failed, so it
+can take such a route from the other VPN; that VPN's watcher re-adds it.
+The watcher is stopped first when the helper stops (`on_stop`), or it
+would re-add the routes its own openfortivpn is deleting.
+
+The route to the gateway itself also fails with "File exists" for a second
+VPN on that gateway, but goes via the LAN router, so the "gateway ppp" match
+skips it. Watching it would loop the tunnel's own traffic into itself once
+the first tunnel deleted it on exit.
+
+Gateway name: a gateway's internal DNS can answer its own name with an
+internal address, so while one tunnel is up a second VPN to that gateway
+would connect through the first tunnel. Each helper adds
+`<public ip> <gateway host> # fortibar-<pid>` to `/etc/hosts` while it's up
+(`pin_gateway`, from openfortivpn's "add host …: gateway <LAN router>"
+line) and removes it on exit; `clear_stale` and `uninstall.sh` remove
+leftovers. Edits go through `with_hosts_lock` (`lockf` on
+`/var/run/fortibar/hosts.lock`): unpinning rewrites the file with `sed -i`,
+and without the lock a concurrent append was lost or a removal undone in
+6–8 of 40 concurrent pin/unpin cycles in a stress test (none with it).
+
+Full tunnel: once the tunnel is up the helper looks up 0.0.0.0/1 and
+128.0.0.0/1 (`route -n get -net … -netmask 128.0.0.0`); if both go through
+its pppN it prints "Routes: full tunnel", otherwise "Routes: split tunnel".
+Don't use openfortivpn's "Registering route" lines: they only appear in a
+Linux-only pppd mode, so every VPN looked full tunnel (seen 2026-12-18). The
+scoped `default … pppN` routes (flag I) every ppp tunnel gets aren't a sign
+of full tunnel either. The app stores it as `Vpn::full_tunnel`
+and notifies (`warn_full_tunnel`) when a full-tunnel VPN is combined with
+another; it doesn't block. Full-tunnel VPNs, and VPNs with overlapping
+internal ranges, still can't be combined.
+
+The helper runs under macOS's bash 3.2: with `set -u`, `${arr[*]}` of an
+empty array is "unbound" and kills the script (or the output reader), and
+there are no associative arrays (hence awk for route ownership).
+
+Windows: each tunnel gets its own wintun adapter (`--interface=FortiBar-<id
+prefix>`); openconnect would otherwise name it after the gateway. Untested.
+
+Tested with a stubbed helper (fake openfortivpn, stub route/netstat/scutil
+over a shared routing table): the newest same-gateway VPN takes shared
+routes, the older one takes them back when it closes (also under a broad
+range on a third tunnel), other-gateway clash left and re-added, full-tunnel
+detection. With real tunnels (2026-12-18, older code): four VPNs at once,
+three on one gateway; disconnecting one moved its shared routes to another.
 
 ## Security review (2026-11-13)
 

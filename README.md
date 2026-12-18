@@ -10,6 +10,15 @@ with different accounts. Switching VPNs normally needs no email, password or OTP
 VPNs without SSO log in with a username and password instead. Each VPN keeps its own,
 so several accounts work side by side, even on the same gateway.
 
+You can connect several VPNs at the same time. Tick each one in the menu;
+**Disconnect All** stops them together. Untick **Multiple VPNs at Once** to go back to
+one at a time: connecting a VPN then disconnects the others. A VPN that sends all your traffic through
+itself (full tunnel), or two VPNs that use the same internal addresses, can't share
+the Mac: FortiBar warns when they're combined, or when part of a VPN is unreachable
+because another VPN already routes those addresses. When VPNs on the same gateway are
+given the same addresses, those go through the VPN you connected last; disconnect it
+and they move back to the one before.
+
 ## macOS
 
 ### Install a release (Apple Silicon)
