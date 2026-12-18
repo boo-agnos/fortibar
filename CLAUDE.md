@@ -71,8 +71,13 @@ skips it. Watching it would loop the tunnel's own traffic into itself once
 the first tunnel deleted it on exit (openfortivpn on macOS doesn't notice
 its add failed, so it always deletes the route).
 
-Full tunnel: the helper prints "Routes: full tunnel" (no pushed routes, or a
-/0 or /1) or "Routes: split tunnel". The app stores it as `Vpn::full_tunnel`
+Full tunnel: once the tunnel is up the helper looks up 0.0.0.0/1 and
+128.0.0.0/1 (`route -n get -net … -netmask 128.0.0.0`); if both go through
+its pppN it prints "Routes: full tunnel", otherwise "Routes: split tunnel".
+Don't use openfortivpn's "Registering route" lines: they only appear in a
+Linux-only pppd mode, so every VPN looked full tunnel (seen 2026-12-18). The
+scoped `default … pppN` routes (flag I) every ppp tunnel gets aren't a sign
+of full tunnel either. The app stores it as `Vpn::full_tunnel`
 and notifies (`warn_full_tunnel`) when a full-tunnel VPN is combined with
 another; it doesn't block. Full-tunnel VPNs, and VPNs with overlapping
 internal ranges, still can't be combined.

@@ -299,7 +299,7 @@ OFV_PID=$!
 (
 	# Keep handling DNS even if the app went away and stdout is closed.
 	trap '' PIPE
-	addresses="" iface="" d="" mask="" routes=0 full=0 seen=" " gw_ip=""
+	addresses="" iface="" d="" half="" full=0 seen=" " gw_ip=""
 	shared=()
 	while IFS= read -r line; do
 		echo "$line" 2>/dev/null
@@ -307,12 +307,6 @@ OFV_PID=$!
 			*"Got addresses:"*) addresses="$line" ;;
 			*"Interface ppp"*" is UP."*)
 				iface="$(sed -n 's/.*Interface \(ppp[0-9]*\) is UP.*/\1/p' <<<"$line")" ;;
-			# Each route the gateway pushes: "Registering route 10.1.2.0/255.255.255.0 via …".
-			# A /0 or /1 sends everything (or half the internet) through the tunnel.
-			*"Registering route "*)
-				routes=$((routes + 1))
-				mask="$(sed -n 's/.*Registering route [0-9.]*\/\([0-9.]*\) .*/\1/p' <<<"$line")"
-				[[ "$mask" == 0.0.0.0 || "$mask" == 128.0.0.0 ]] && full=1 ;;
 			# /sbin/route, run by openfortivpn for a pushed route through our
 			# interface: "add net 10.1.2.0: gateway ppp1: File exists". (Its
 			# route to the gateway itself goes via the LAN router, so the
@@ -326,13 +320,10 @@ OFV_PID=$!
 					shared+=("$d")
 					seen="$seen$d "
 				fi ;;
-			# A pushed route added through our interface: "add net 10.1.2.0: gateway ppp1".
-			# openfortivpn only prints "Registering route" with -v, so count these too.
-			"add net "*": gateway ppp"* | "add host "*": gateway ppp"*)
-				d="${line#add * }"
-				d="${d%%:*}"
-				routes=$((routes + 1))
-				[[ "$d" == 0.0.0.0 || "$d" == 128.0.0.0 ]] && full=1 ;;
+			# A pushed route added through our interface: "add host 10.1.2.3: gateway
+			# ppp1". Nothing to do (full tunnel is read from the routing table
+			# below), but it mustn't be taken for the gateway's route next.
+			"add net "*": gateway ppp"* | "add host "*": gateway ppp"*) ;;
 			# The route to the gateway itself, through the LAN router:
 			# "add host 203.0.113.5: gateway 192.168.1.1".
 			"add host "*": gateway "*)
@@ -340,12 +331,22 @@ OFV_PID=$!
 				d="${d%%:*}"
 				[[ -z "$gw_ip" ]] && gw_ip="$d" ;;
 			*"Tunnel is up and running."*)
-				[[ -n "$iface" ]] && printf '%s %s\n' "$GW" "$iface" >"$STATE_DIR/$$"
-				# With no pushed routes, openfortivpn makes the tunnel the default route.
-				if (( routes == 0 || full )); then
-					echo "Routes: full tunnel: all traffic goes through ${iface:-the tunnel}"
-				else
-					echo "Routes: split tunnel, $routes routes"
+				if [[ -n "$iface" ]]; then
+					printf '%s %s\n' "$GW" "$iface" >"$STATE_DIR/$$"
+					# Full tunnel: both halves of the internet go through us,
+					# whether openfortivpn replaced the default route or the
+					# gateway pushed 0/1 + 128/1. (Its "Registering route" lines
+					# only appear in a Linux-only pppd mode, so they can't tell.)
+					full=1
+					for half in 0.0.0.0 128.0.0.0; do
+						[[ "$(route -n get -net "$half" -netmask 128.0.0.0 2>/dev/null |
+							awk '/interface:/ {print $2}')" == "$iface" ]] || full=0
+					done
+					if (( full )); then
+						echo "Routes: full tunnel: all traffic goes through $iface"
+					else
+						echo "Routes: split tunnel"
+					fi
 				fi
 				[[ -n "$gw_ip" ]] && pin_gateway "$gw_ip"
 				[[ -n "$addresses" ]] && set_dns "$addresses" "$iface"
