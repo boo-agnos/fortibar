@@ -50,7 +50,11 @@ giving up after 10 attempts.
 ## Several VPNs at once
 
 Each VPN has its own `Conn` in `main.rs` (phase, tunnel, reconnect state),
-so any number can be connected together. The helper writes DNS to
+so any number can be connected together. The **Multiple VPNs at Once** menu
+item (on by default; off is the file `one-vpn-at-a-time` in the data folder,
+`several_wanted`) turns that off: `connect` then disconnects the others
+first, and the status JSON reports it as `multiple_vpns`. Turning it off
+leaves what's already connected. The helper writes DNS to
 `State:/Network/Service/fortibar-<pid>/DNS` and clears keys whose helper
 is gone. It only uses DNS servers routed through its own pppN.
 

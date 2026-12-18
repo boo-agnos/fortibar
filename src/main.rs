@@ -405,6 +405,8 @@ impl App {
         }
         let has_log = self.logs.values().any(|l| !l.is_empty());
         let _ = menu.append(&MenuItem::with_id("log", "Show Log", has_log, None));
+        let several = several_wanted();
+        let _ = menu.append(&CheckMenuItem::with_id("several", "Multiple VPNs at Once", true, several, None));
         let login = platform::launch_at_login();
         let _ = menu.append(&CheckMenuItem::with_id("login", "Start at Login", true, login, None));
         // Windows has no notifications (the tray icon shows the state).
@@ -482,6 +484,8 @@ impl App {
                 platform::open_text(&path);
             }
             "login" => platform::set_launch_at_login(!platform::launch_at_login()),
+            // Turning it off leaves what's connected; it applies from the next connect.
+            "several" => set_several_wanted(!several_wanted()),
             "notifications" => {
                 // macOS is blocking them: only System Settings can turn them
                 // back on, so open it rather than just ticking the box.
@@ -555,7 +559,14 @@ impl App {
             }
             None => {}
         }
-        self.warn_full_tunnel(&id);
+        if several_wanted() {
+            self.warn_full_tunnel(&id);
+        } else {
+            // One VPN at a time: switching to this one takes the others down.
+            for other in self.conn_ids().into_iter().filter(|o| *o != id) {
+                self.disconnect(&other);
+            }
+        }
         self.start_auth(target, &id);
     }
 
@@ -1384,7 +1395,8 @@ impl App {
                 let Some(vpn) = self.find_vpn(&name).cloned() else { return self.no_such_vpn(&name) };
                 // Unlike the menu, asking again for a VPN that's already up
                 // (or coming up) leaves it alone instead of toggling it off.
-                // Other VPNs stay connected.
+                // Other VPNs stay connected, unless Multiple VPNs at Once is
+                // off.
                 let active = self.phase(&vpn.id).is_some_and(|p| p != Phase::Disconnecting);
                 if !active {
                     self.connect(target, vpn.id.clone());
@@ -1459,6 +1471,8 @@ impl App {
             "connected": connected,
             "waiting_for_user": ids.iter().any(|id| self.waiting_for_user(id)),
             "last_error": self.last_error_vpn.as_ref().and_then(|id| self.errors.get(id)),
+            // Multiple VPNs at Once: when false, connecting one disconnects the others.
+            "multiple_vpns": several_wanted(),
             "vpns": vpns,
         })
     }
@@ -1480,6 +1494,21 @@ fn set_notifications_wanted(on: bool) {
         let _ = std::fs::write(&path, "");
     }
     platform::set_notifications_muted(!on);
+}
+
+/// Whether several VPNs may be connected together (the Multiple VPNs at Once
+/// menu item, on by default). Off is recorded as a file in the data folder.
+fn several_wanted() -> bool {
+    !config::data_dir().join("one-vpn-at-a-time").exists()
+}
+
+fn set_several_wanted(on: bool) {
+    let path = config::data_dir().join("one-vpn-at-a-time");
+    if on {
+        let _ = std::fs::remove_file(&path);
+    } else {
+        let _ = std::fs::write(&path, "");
+    }
 }
 
 fn center(window: &Window) {

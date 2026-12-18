@@ -19,7 +19,8 @@ const PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 
 const INSTRUCTIONS: &str = "FortiBar is the user's FortiGate SSL-VPN client. Call get_status first: it \
 lists the configured VPNs and which are connected. Several VPNs can be connected at once; connecting \
-to one leaves the others up. Connecting may open a FortiBar window where the user has to sign in \
+to one leaves the others up, unless the user turned that off (multiple_vpns is false in get_status), \
+in which case connecting to one disconnects the others. Connecting may open a FortiBar window where the user has to sign in \
 (Microsoft SSO) or type a password. When a result says it's waiting for the user, tell them to finish \
 signing in rather than retrying.";
 
