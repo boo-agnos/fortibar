@@ -280,18 +280,34 @@ clear_dns() {
 # So pin the gateway's name to the public address we connected to, in
 # /etc/hosts, for as long as this tunnel is up. Each helper tags its own line.
 HOSTS=/etc/hosts
+# Edits to $HOSTS go one helper at a time: unpinning rewrites the file (sed
+# -i), so a pin appended by another helper meanwhile would be lost, and the
+# next VPN to that gateway would resolve it to its internal address. lockf
+# holds a kernel (flock) lock while it runs the command, which goes away
+# with the process, so a helper that dies can't leave it stuck. If it isn't
+# free after 10s (75: EX_TEMPFAIL), edit anyway rather than skip the pin.
+with_hosts_lock() {
+	local rc=0
+	lockf -k -s -t 10 "$STATE_DIR/hosts.lock" "$@" || rc=$?
+	if (( rc == 75 )); then
+		rc=0
+		"$@" || rc=$?
+	fi
+	return "$rc"
+}
 pin_gateway() {
 	local host="${GW%:*}" ip="$1"
 	[[ "$host" =~ ^[0-9.]+$ ]] && return
 	[[ "$ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return
-	printf '%s %s # fortibar-%s\n' "$ip" "$host" "$$" >>"$HOSTS"
+	# shellcheck disable=SC2016 # expanded by that sh
+	with_hosts_lock /bin/sh -c 'printf "%s\n" "$1" >>"$2"' sh "$ip $host # fortibar-$$" "$HOSTS"
 	echo "DNS: $host stays at $ip while this tunnel is up"
 }
 # $1: the helper pid whose lines go.
 unpin_gateway() {
 	[[ "$1" =~ ^[0-9]+$ ]] || return
 	grep -q " # fortibar-$1\$" "$HOSTS" 2>/dev/null || return
-	sed -i '' "/ # fortibar-$1\$/d" "$HOSTS"
+	with_hosts_lock sed -i '' "/ # fortibar-$1\$/d" "$HOSTS"
 }
 
 # Everything comes from the command line; an empty --config stops openfortivpn
@@ -350,8 +366,8 @@ clear_stale() {
 		ps -p "$pid" -o command= 2>/dev/null | grep -q fortivpn-helper || unpin_gateway "$pid"
 	done < <(sed -n 's/.* # fortibar-\([0-9][0-9]*\)$/\1/p' "$HOSTS" | sort -u)
 }
-clear_stale >/dev/null 2>&1
 mkdir -p -m 755 "$STATE_DIR"
+clear_stale >/dev/null 2>&1
 
 # The app holds our stdin open while it wants the tunnel up. EOF means it
 # disconnected, quit or crashed: stop, rather than leave a tunnel running

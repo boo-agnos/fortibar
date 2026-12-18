@@ -87,6 +87,17 @@ VPN on that gateway, but goes via the LAN router, so the "gateway ppp" match
 skips it. Watching it would loop the tunnel's own traffic into itself once
 the first tunnel deleted it on exit.
 
+Gateway name: a gateway's internal DNS can answer its own name with an
+internal address, so while one tunnel is up a second VPN to that gateway
+would connect through the first tunnel. Each helper adds
+`<public ip> <gateway host> # fortibar-<pid>` to `/etc/hosts` while it's up
+(`pin_gateway`, from openfortivpn's "add host …: gateway <LAN router>"
+line) and removes it on exit; `clear_stale` and `uninstall.sh` remove
+leftovers. Edits go through `with_hosts_lock` (`lockf` on
+`/var/run/fortibar/hosts.lock`): unpinning rewrites the file with `sed -i`,
+and without the lock a concurrent append was lost or a removal undone in
+6–8 of 40 concurrent pin/unpin cycles in a stress test (none with it).
+
 Full tunnel: once the tunnel is up the helper looks up 0.0.0.0/1 and
 128.0.0.0/1 (`route -n get -net … -netmask 128.0.0.0`); if both go through
 its pppN it prints "Routes: full tunnel", otherwise "Routes: split tunnel".
