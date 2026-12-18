@@ -47,12 +47,15 @@ Both are set in Edit VPN (`src/form.html`).
 Not tested yet: Windows (not built or run there), SSO VPNs reconnecting,
 giving up after 10 attempts.
 
-## Back burner
+## Several VPNs at once
 
-- Connecting to several VPNs at once. It needs a per-VPN DNS key in
-  `scripts/fortivpn-helper.sh` and per-VPN status/tunnel state in `main.rs`.
-  Full-tunnel VPNs, and VPNs with overlapping internal ranges, can't be
-  combined.
+Each VPN has its own `Conn` in `main.rs` (phase, tunnel, reconnect state),
+so any number can be connected together. The helper writes DNS to
+`State:/Network/Service/fortibar-<pid>/DNS` and clears keys whose helper
+is gone. When two VPNs on one gateway push the same split routes, the second
+gets "File exists"; the helper watches those routes and moves them to its own
+pppN if the first tunnel goes down. Full-tunnel VPNs, and VPNs with
+overlapping internal ranges, still can't be combined.
 
 ## Security review (2026-11-13)
 

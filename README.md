@@ -10,6 +10,9 @@ with different accounts. Switching VPNs normally needs no email, password or OTP
 VPNs without SSO log in with a username and password instead. Each VPN keeps its own,
 so several accounts work side by side, even on the same gateway.
 
+You can connect several VPNs at the same time. Tick each one in the menu;
+**Disconnect All** stops them together.
+
 ## macOS
 
 ### Install a release (Apple Silicon)

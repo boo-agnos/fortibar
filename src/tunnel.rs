@@ -16,7 +16,6 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// reported back to the event loop tagged with `session`, so events from an
 /// old tunnel can't be mistaken for the current one.
 pub struct Tunnel {
-    pub vpn_id: String,
     pub session: u64,
     pid: u32,
     exited: Arc<AtomicBool>,
@@ -112,7 +111,7 @@ impl Tunnel {
             let _ = proxy.send_event(UserEvent::TunnelExited(session, code));
         });
 
-        Ok(Tunnel { vpn_id: vpn.id.clone(), session, pid, exited, keepalive: Mutex::new(keepalive) })
+        Ok(Tunnel { session, pid, exited, keepalive: Mutex::new(keepalive) })
     }
 
     /// Asks the tunnel to shut down. On macOS closing the helper's stdin

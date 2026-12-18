@@ -48,12 +48,13 @@ pub enum UserEvent {
     /// Sign-in didn't complete silently; show the window to the user.
     AuthReveal(String, u64),
     Form(String),
-    /// Username/password window for VPNs that don't use SSO.
-    Login(String),
+    /// Username/password window for VPNs that don't use SSO: the VPN's id
+    /// and what the window sent.
+    Login(String, String),
     TunnelLine(u64, String),
     TunnelExited(u64, Option<i32>),
-    /// Time for the next automatic reconnect attempt; the u64 matches
-    /// `App::reconnect_token` unless the attempt was cancelled since.
+    /// Time for the next automatic reconnect attempt; the u64 matches that
+    /// VPN's `Conn::reconnect_token` unless the attempt was cancelled since.
     Reconnect(String, u64),
     /// A request from fortibar-mcp (an AI agent), answered on the sender.
     Control(Command, mpsc::Sender<Value>),
@@ -61,14 +62,15 @@ pub enum UserEvent {
     NotificationsChanged,
 }
 
-enum Status {
-    Idle,
-    SigningIn(String),
-    Connecting(String),
-    Connected(String),
-    Disconnecting(String),
+/// Where one VPN's connection is. A VPN with no `Conn` is disconnected.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    SigningIn,
+    Connecting,
+    Connected,
+    Disconnecting,
     /// The tunnel dropped and auto-reconnect is waiting to try again.
-    Reconnecting(String),
+    Reconnecting,
 }
 
 /// Waits before each automatic reconnect attempt; the last repeats.
@@ -94,13 +96,59 @@ struct AuthWindow {
     _context: WebContext,
 }
 
-/// Credentials the current tunnel was started with, kept until it's up so a
+/// Credentials the tunnel was started with, kept until it's up so a
 /// certificate-trust retry doesn't ask again and a typed password can be
 /// saved once it's proven right.
 struct PasswordLogin {
     username: String,
     password: String,
     typed: bool,
+}
+
+/// One VPN's connection, from sign-in until its tunnel is down. Several VPNs
+/// can each have one at the same time.
+struct Conn {
+    phase: Phase,
+    tunnel: Option<Tunnel>,
+    /// Connect again once the tunnel being taken down has gone.
+    restart: bool,
+    /// Certificate digest openfortivpn asked us to trust, if any.
+    pending_cert: Option<String>,
+    sudo_failed: bool,
+    /// The gateway rejected the username or password.
+    auth_failed: bool,
+    password_login: Option<PasswordLogin>,
+    /// The current SSO sign-in attempt, so stale timers are ignored.
+    attempt: u64,
+    /// The current SSO sign-in has already been restarted once because the
+    /// gateway didn't issue a session cookie.
+    saml_retried: bool,
+    /// The sign-in / tunnel in progress is an automatic reconnect.
+    reconnecting: bool,
+    /// Automatic reconnect attempts in a row.
+    retries: u32,
+    reconnect_token: u64,
+    connected_at: Option<Instant>,
+}
+
+impl Conn {
+    fn new(phase: Phase) -> Conn {
+        Conn {
+            phase,
+            tunnel: None,
+            restart: false,
+            pending_cert: None,
+            sudo_failed: false,
+            auth_failed: false,
+            password_login: None,
+            attempt: 0,
+            saml_retried: false,
+            reconnecting: false,
+            retries: 0,
+            reconnect_token: 0,
+            connected_at: None,
+        }
+    }
 }
 
 struct App {
@@ -111,33 +159,20 @@ struct App {
     auth: HashMap<String, AuthWindow>,
     /// The add/edit window, and the id of the VPN it edits (None: a new one).
     form: Option<(Window, WebView, Option<String>)>,
-    /// Password prompt and the VPN it's for.
-    login: Option<(String, Window, WebView)>,
-    status: Status,
-    tunnel: Option<Tunnel>,
-    /// VPN to connect to once the current tunnel has shut down.
-    next_vpn: Option<String>,
-    /// Certificate digest openfortivpn asked us to trust, if any.
-    pending_cert: Option<String>,
-    sudo_failed: bool,
-    /// The gateway rejected the username or password.
-    auth_failed: bool,
-    password_login: Option<PasswordLogin>,
-    attempt: u64,
-    /// The current SSO sign-in has already been restarted once because the
-    /// gateway didn't issue a session cookie.
-    saml_retried: bool,
-    session: u64,
-    log: VecDeque<String>,
-    /// Why the last connect attempt failed or dropped, for AI agents, which
-    /// can't see the alert.
-    last_error: Option<String>,
-    /// The VPN whose sign-in / tunnel in progress is an automatic reconnect.
-    reconnecting: Option<String>,
-    /// Automatic reconnect attempts in a row.
-    retries: u32,
-    reconnect_token: u64,
-    connected_at: Option<Instant>,
+    /// Password prompts, by VPN id.
+    login: HashMap<String, (Window, WebView)>,
+    /// Connections by VPN id.
+    conns: HashMap<String, Conn>,
+    /// Hands out sign-in attempts, tunnel sessions and reconnect tokens, so
+    /// events from an old one can't be mistaken for the current one.
+    seq: u64,
+    /// Each VPN's tunnel output.
+    logs: HashMap<String, VecDeque<String>>,
+    /// Why each VPN's last connect attempt failed or dropped, for AI agents,
+    /// which can't see the alert.
+    errors: HashMap<String, String>,
+    /// The VPN that failed most recently.
+    last_error_vpn: Option<String>,
 }
 
 fn main() {
@@ -169,23 +204,12 @@ fn main() {
         _app_menu: None,
         auth: HashMap::new(),
         form: None,
-        login: None,
-        status: Status::Idle,
-        tunnel: None,
-        next_vpn: None,
-        pending_cert: None,
-        sudo_failed: false,
-        auth_failed: false,
-        password_login: None,
-        attempt: 0,
-        saml_retried: false,
-        session: 0,
-        log: VecDeque::new(),
-        last_error: None,
-        reconnecting: None,
-        retries: 0,
-        reconnect_token: 0,
-        connected_at: None,
+        login: HashMap::new(),
+        conns: HashMap::new(),
+        seq: 0,
+        logs: HashMap::new(),
+        errors: HashMap::new(),
+        last_error_vpn: None,
     };
     control::start(app.proxy.clone());
     // Older builds saved Microsoft session cookies unencrypted. Encrypt them
@@ -206,15 +230,16 @@ fn main() {
             Event::WindowEvent { window_id, event: WindowEvent::CloseRequested, .. } => {
                 if app.form.as_ref().is_some_and(|(w, ..)| w.id() == window_id) {
                     app.form = None;
-                } else if app.login.as_ref().is_some_and(|(_, w, _)| w.id() == window_id) {
-                    app.cancel_login();
+                } else if let Some(id) =
+                    app.login.iter().find(|(_, (w, _))| w.id() == window_id).map(|(id, _)| id.clone())
+                {
+                    app.cancel_login(&id);
                 } else if let Some(id) =
                     app.auth.iter().find(|(_, a)| a.window.id() == window_id).map(|(id, _)| id.clone())
                 {
                     app.auth[&id].window.set_visible(false);
-                    if matches!(&app.status, Status::SigningIn(s) if *s == id) {
-                        app.stop_reconnecting();
-                        app.status = Status::Idle;
+                    if app.phase(&id) == Some(Phase::SigningIn) {
+                        app.conns.remove(&id);
                         app.refresh();
                     }
                 }
@@ -284,13 +309,31 @@ impl App {
         self.vpn(id).map(|v| v.name.clone()).unwrap_or_default()
     }
 
-    fn active_vpn(&self) -> Option<&str> {
-        match &self.status {
-            Status::SigningIn(id) | Status::Connecting(id) | Status::Connected(id) | Status::Reconnecting(id) => {
-                Some(id)
-            }
-            _ => None,
-        }
+    fn phase(&self, id: &str) -> Option<Phase> {
+        self.conns.get(id).map(|c| c.phase)
+    }
+
+    fn next_seq(&mut self) -> u64 {
+        self.seq += 1;
+        self.seq
+    }
+
+    /// This VPN's connection, made if it has none yet.
+    fn conn(&mut self, id: &str) -> &mut Conn {
+        self.conns.entry(id.to_string()).or_insert_with(|| Conn::new(Phase::SigningIn))
+    }
+
+    /// The VPN whose tunnel is `session`.
+    fn session_vpn(&self, session: u64) -> Option<String> {
+        self.conns
+            .iter()
+            .find(|(_, c)| c.tunnel.as_ref().is_some_and(|t| t.session == session))
+            .map(|(id, _)| id.clone())
+    }
+
+    /// Ids with a connection, in the order the VPNs are listed.
+    fn conn_ids(&self) -> Vec<String> {
+        self.vpns.iter().filter(|v| self.conns.contains_key(&v.id)).map(|v| v.id.clone()).collect()
     }
 
     fn later(&self, delay: Duration, event: UserEvent) {
@@ -305,38 +348,45 @@ impl App {
 
     fn build_menu(&self) -> Menu {
         let menu = Menu::new();
-        let _ = menu.append(&MenuItem::new(self.status_text(), false, None));
+        let ids = self.conn_ids();
+        if ids.is_empty() {
+            let _ = menu.append(&MenuItem::new("Not connected", false, None));
+        }
+        for id in &ids {
+            let _ = menu.append(&MenuItem::new(self.status_text(id), false, None));
+        }
         let _ = menu.append(&PredefinedMenuItem::separator());
         self.append_items(&menu);
         menu
     }
 
-    fn status_text(&self) -> String {
-        match &self.status {
-            Status::Idle => "Not connected".to_string(),
-            Status::SigningIn(id) => format!("Signing in to {}…", self.vpn_name(id)),
-            Status::Connecting(id) => format!("Connecting to {}…", self.vpn_name(id)),
-            Status::Connected(id) => format!("Connected to {}", self.vpn_name(id)),
-            Status::Disconnecting(id) => format!("Disconnecting from {}…", self.vpn_name(id)),
-            Status::Reconnecting(id) => format!("Reconnecting to {}… (attempt {})", self.vpn_name(id), self.retries),
+    fn status_text(&self, id: &str) -> String {
+        let name = self.vpn_name(id);
+        match self.conns.get(id) {
+            None => format!("{name}: not connected"),
+            Some(c) => match c.phase {
+                Phase::SigningIn => format!("Signing in to {name}…"),
+                Phase::Connecting => format!("Connecting to {name}…"),
+                Phase::Connected => format!("Connected to {name}"),
+                Phase::Disconnecting => format!("Disconnecting from {name}…"),
+                Phase::Reconnecting => format!("Reconnecting to {name}… (attempt {})", c.retries),
+            },
         }
     }
 
     fn append_items(&self, menu: &Menu) {
-
         if self.vpns.is_empty() {
             let _ = menu.append(&MenuItem::new("No VPNs yet", false, None));
         }
-        let active = self.active_vpn();
         for v in &self.vpns {
-            let checked = active == Some(v.id.as_str());
+            // Ticked while it's up or coming up; clicking it again turns it off.
+            let checked = self.phase(&v.id).is_some_and(|p| p != Phase::Disconnecting);
             let _ = menu.append(&CheckMenuItem::with_id(format!("vpn:{}", v.id), &v.name, true, checked, None));
         }
         let _ = menu.append(&PredefinedMenuItem::separator());
 
-        let can_disconnect =
-            self.tunnel.is_some() || matches!(self.status, Status::SigningIn(_) | Status::Reconnecting(_));
-        let _ = menu.append(&MenuItem::with_id("disconnect", "Disconnect", can_disconnect, None));
+        let title = if self.conns.len() > 1 { "Disconnect All" } else { "Disconnect" };
+        let _ = menu.append(&MenuItem::with_id("disconnect", title, !self.conns.is_empty(), None));
         let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&MenuItem::with_id("add", "Add VPN…", true, None));
 
@@ -349,7 +399,8 @@ impl App {
                 let _ = menu.append(&sub);
             }
         }
-        let _ = menu.append(&MenuItem::with_id("log", "Show Log", !self.log.is_empty(), None));
+        let has_log = self.logs.values().any(|l| !l.is_empty());
+        let _ = menu.append(&MenuItem::with_id("log", "Show Log", has_log, None));
         let login = platform::launch_at_login();
         let _ = menu.append(&CheckMenuItem::with_id("login", "Start at Login", true, login, None));
         // Windows has no notifications (the tray icon shows the state).
@@ -366,22 +417,29 @@ impl App {
         #[cfg(target_os = "macos")]
         tls::set_pins(&self.vpns);
         let menu = self.build_menu();
-        let connected = matches!(self.status, Status::Connected(_));
-        let title = match &self.status {
-            Status::Connected(id) => Some(self.vpn_name(id)),
-            Status::SigningIn(_) | Status::Connecting(_) | Status::Disconnecting(_) | Status::Reconnecting(_) => {
-                Some("…".to_string())
-            }
-            // tray-icon ignores a None title on macOS, leaving the old one up.
-            Status::Idle => Some(String::new()),
+        let ids = self.conn_ids();
+        let connected: Vec<String> =
+            ids.iter().filter(|id| self.phase(id) == Some(Phase::Connected)).map(|id| self.vpn_name(id)).collect();
+        let busy = ids.len() > connected.len();
+        // Title text shows next to the icon on macOS; Windows only has the
+        // tooltip. tray-icon ignores a None title on macOS, leaving the old
+        // one up, so "nothing" is an empty string.
+        let mut title = connected.join(", ");
+        if busy {
+            title = if title.is_empty() { "…".to_string() } else { format!("{title} …") };
+        }
+        let tooltip = match ids.is_empty() {
+            true => "FortiBar – Not connected".to_string(),
+            false => format!(
+                "FortiBar – {}",
+                ids.iter().map(|id| self.status_text(id)).collect::<Vec<_>>().join("; ")
+            ),
         };
         if let Some(tray) = &self.tray {
             tray.set_menu(Some(Box::new(menu)));
-            // Title text shows next to the icon on macOS; Windows only has the tooltip.
-            let tooltip = format!("FortiBar – {}", self.status_text());
             let _ = tray.set_tooltip(Some(tooltip));
-            tray.set_title(title);
-            let _ = tray.set_icon_with_as_template(Some(icon::shield(connected)), true);
+            tray.set_title(Some(title));
+            let _ = tray.set_icon_with_as_template(Some(icon::shield(!connected.is_empty())), true);
         }
     }
 
@@ -391,7 +449,7 @@ impl App {
         let vpn_id = vpn_id.to_string();
         match action {
             "vpn" => self.connect(target, vpn_id),
-            "disconnect" => self.disconnect(),
+            "disconnect" => self.disconnect_all(),
             "add" => self.open_form(target, None),
             "edit" => self.open_form(target, self.vpn(&vpn_id).cloned()),
             "forget" => {
@@ -404,9 +462,7 @@ impl App {
             "remove" => {
                 let name = self.vpn_name(&vpn_id);
                 if confirm(&format!("Remove the VPN “{name}”?"), "Remove") {
-                    if self.active_vpn() == Some(vpn_id.as_str()) {
-                        self.disconnect();
-                    }
+                    self.disconnect(&vpn_id);
                     self.forget_login(target, &vpn_id);
                     self.auth.remove(&vpn_id);
                     self.vpns.retain(|v| v.id != vpn_id);
@@ -418,7 +474,7 @@ impl App {
             }
             "log" => {
                 let path = config::data_dir().join("fortibar.log");
-                let _ = std::fs::write(&path, self.log.iter().cloned().collect::<Vec<_>>().join("\n"));
+                let _ = std::fs::write(&path, self.log_text());
                 platform::open_text(&path);
             }
             "login" => platform::set_launch_at_login(!platform::launch_at_login()),
@@ -434,9 +490,16 @@ impl App {
             }
             "quit" => {
                 control::stop();
-                if let Some(t) = &self.tunnel {
-                    t.stop();
-                    t.wait_exit(Duration::from_secs(8));
+                // Stop them all first, so they shut down side by side.
+                for c in self.conns.values() {
+                    if let Some(t) = &c.tunnel {
+                        t.stop();
+                    }
+                }
+                for c in self.conns.values() {
+                    if let Some(t) = &c.tunnel {
+                        t.wait_exit(Duration::from_secs(8));
+                    }
                 }
                 return true;
             }
@@ -446,21 +509,34 @@ impl App {
         false
     }
 
+    /// Every VPN's log, each under its name.
+    fn log_text(&self) -> String {
+        let mut parts = Vec::new();
+        for v in &self.vpns {
+            if let Some(log) = self.logs.get(&v.id).filter(|l| !l.is_empty()) {
+                let lines: Vec<&str> = log.iter().map(String::as_str).collect();
+                parts.push(format!("===== {} =====\n{}", v.name, lines.join("\n")));
+            }
+        }
+        parts.join("\n\n")
+    }
+
     // ---- connect / disconnect -------------------------------------------
 
+    /// Connects `id` alongside any VPNs already up, or turns it off if it's
+    /// already up or coming up (the menu item toggles).
     fn connect(&mut self, target: &Target, id: String) {
-        // Anything the user starts replaces an automatic reconnect.
-        self.stop_reconnecting();
-        match &self.status {
+        match self.phase(&id) {
             // Clicking a VPN that's waiting to reconnect cancels that.
-            Status::Reconnecting(cur) if *cur == id => {
-                self.status = Status::Idle;
+            Some(Phase::Reconnecting) => {
+                self.conns.remove(&id);
                 return;
             }
-            // Clicking the active VPN toggles it off.
-            Status::Connected(cur) | Status::Connecting(cur) if *cur == id => return self.disconnect(),
-            Status::SigningIn(cur) if *cur == id => {
-                if let Some((_, w, _)) = &self.login {
+            Some(Phase::Connected | Phase::Connecting) => return self.disconnect(&id),
+            Some(Phase::SigningIn) => {
+                // Anything the user starts replaces an automatic reconnect.
+                self.stop_reconnecting(&id);
+                if let Some((w, _)) = self.login.get(&id) {
                     w.set_focus();
                 } else if let Some(a) = self.auth.get(&id) {
                     a.window.set_visible(true);
@@ -468,50 +544,47 @@ impl App {
                 }
                 return;
             }
-            Status::SigningIn(cur) => {
-                if let Some(a) = self.auth.get(cur) {
-                    a.window.set_visible(false);
-                }
-                self.login = None;
+            // Still coming down: bring it back up once it has.
+            Some(Phase::Disconnecting) => {
+                self.conn(&id).restart = true;
+                return;
             }
-            _ => {}
-        }
-        if let Some(t) = &self.tunnel {
-            // Switch: bring the current tunnel down first, then sign in to
-            // the new one when TunnelExited arrives.
-            self.next_vpn = Some(id);
-            self.status = Status::Disconnecting(t.vpn_id.clone());
-            t.stop();
-            return;
+            None => {}
         }
         self.start_auth(target, &id);
     }
 
-    fn disconnect(&mut self) {
-        self.next_vpn = None;
-        self.stop_reconnecting();
-        if let Some(t) = &self.tunnel {
-            self.status = Status::Disconnecting(t.vpn_id.clone());
+    fn disconnect(&mut self, id: &str) {
+        let Some(c) = self.conns.get_mut(id) else { return };
+        c.restart = false;
+        c.reconnecting = false;
+        c.retries = 0;
+        if let Some(t) = &c.tunnel {
+            c.phase = Phase::Disconnecting;
             t.stop();
-        } else if let Status::Reconnecting(_) = &self.status {
-            self.status = Status::Idle;
-        } else if let Status::SigningIn(id) = &self.status {
+            return;
+        }
+        // Signing in or waiting to reconnect: nothing is running yet.
+        if c.phase == Phase::SigningIn {
             if let Some(a) = self.auth.get(id) {
                 a.window.set_visible(false);
             }
-            self.login = None;
-            self.status = Status::Idle;
+            self.login.remove(id);
+        }
+        self.conns.remove(id);
+    }
+
+    fn disconnect_all(&mut self) {
+        for id in self.conns.keys().cloned().collect::<Vec<_>>() {
+            self.disconnect(&id);
         }
     }
 
     /// The password window was closed or cancelled.
-    fn cancel_login(&mut self) {
-        if let Some((id, _, _)) = self.login.take() {
-            if matches!(&self.status, Status::SigningIn(s) if *s == id) {
-                self.stop_reconnecting();
-                self.status = Status::Idle;
-                self.refresh();
-            }
+    fn cancel_login(&mut self, id: &str) {
+        if self.login.remove(id).is_some() && self.phase(id) == Some(Phase::SigningIn) {
+            self.conns.remove(id);
+            self.refresh();
         }
     }
 
@@ -519,74 +592,88 @@ impl App {
         self.start_auth_with(target, id, None);
     }
 
-    fn stop_reconnecting(&mut self) {
-        self.reconnecting = None;
-        self.retries = 0;
-        // Invalidates any attempt already scheduled.
-        self.reconnect_token += 1;
+    /// Ends automatic reconnecting for `id`; any attempt already scheduled
+    /// is ignored when it comes due.
+    fn stop_reconnecting(&mut self, id: &str) {
+        if let Some(c) = self.conns.get_mut(id) {
+            c.reconnecting = false;
+            c.retries = 0;
+            c.reconnect_token = 0;
+        }
+    }
+
+    fn set_error(&mut self, id: &str, text: String) {
+        self.errors.insert(id.to_string(), text);
+        self.last_error_vpn = Some(id.to_string());
     }
 
     /// The tunnel to `id` dropped, or an automatic attempt to bring it back
     /// failed: wait, then try again, or give up after MAX_RECONNECTS.
     fn schedule_reconnect(&mut self, id: &str) {
         let name = self.vpn_name(id);
-        if self.retries >= MAX_RECONNECTS {
-            let tries = self.retries;
-            self.stop_reconnecting();
-            self.status = Status::Idle;
-            self.last_error = Some(format!("Couldn't reconnect to {name} after {tries} attempts."));
+        let token = self.next_seq();
+        let c = self.conn(id);
+        if c.retries >= MAX_RECONNECTS {
+            let tries = c.retries;
+            self.conns.remove(id);
+            self.set_error(id, format!("Couldn't reconnect to {name} after {tries} attempts."));
             notify("Couldn't reconnect the VPN", &name);
             return;
         }
-        let delay = RECONNECT_DELAYS[(self.retries as usize).min(RECONNECT_DELAYS.len() - 1)];
-        if self.retries == 0 {
+        let delay = RECONNECT_DELAYS[(c.retries as usize).min(RECONNECT_DELAYS.len() - 1)];
+        if c.retries == 0 {
             notify("VPN connection dropped – reconnecting", &name);
         }
-        self.retries += 1;
-        self.reconnect_token += 1;
-        self.status = Status::Reconnecting(id.to_string());
-        self.push_log(format!("FortiBar: reconnecting in {delay}s (attempt {} of {MAX_RECONNECTS})", self.retries));
-        self.later(Duration::from_secs(delay), UserEvent::Reconnect(id.to_string(), self.reconnect_token));
+        c.retries += 1;
+        c.reconnect_token = token;
+        c.reconnecting = false;
+        c.phase = Phase::Reconnecting;
+        let attempt = c.retries;
+        self.push_log(id, format!("FortiBar: reconnecting in {delay}s (attempt {attempt} of {MAX_RECONNECTS})"));
+        self.later(Duration::from_secs(delay), UserEvent::Reconnect(id.to_string(), token));
     }
 
     fn on_reconnect(&mut self, target: &Target, id: String, token: u64) {
-        let waiting = matches!(&self.status, Status::Reconnecting(s) if *s == id);
-        if !waiting || token != self.reconnect_token {
+        let due = self.conns.get(&id).is_some_and(|c| c.phase == Phase::Reconnecting && c.reconnect_token == token);
+        if !due {
             return;
         }
         // Turned off in Edit VPN while waiting.
         if !self.vpn(&id).is_some_and(|v| v.auto_reconnect) {
-            self.stop_reconnecting();
-            self.status = Status::Idle;
+            self.conns.remove(&id);
             return self.refresh();
         }
-        self.reconnecting = Some(id.clone());
-        let last_error = self.last_error.clone();
+        self.conn(&id).reconnecting = true;
+        let last_error = self.errors.get(&id).cloned();
         self.start_auth(target, &id);
         // Keep saying why we're reconnecting until it's back up.
-        if self.last_error.is_none() {
-            self.last_error = last_error;
+        if let (false, Some(e)) = (self.errors.contains_key(&id), last_error) {
+            self.errors.insert(id.clone(), e);
         }
         self.refresh();
     }
 
-    fn push_log(&mut self, line: String) {
-        self.log.push_back(line);
-        if self.log.len() > control::MAX_LOG_LINES {
-            self.log.pop_front();
+    fn push_log(&mut self, id: &str, line: String) {
+        let log = self.logs.entry(id.to_string()).or_default();
+        log.push_back(line);
+        if log.len() > control::MAX_LOG_LINES {
+            log.pop_front();
         }
     }
 
     /// `retry` carries the credentials of a password tunnel being restarted
     /// (after trusting its certificate), so the user isn't asked again.
     fn start_auth_with(&mut self, target: &Target, id: &str, retry: Option<PasswordLogin>) {
-        let Some(vpn) = self.vpn(id).cloned() else { return };
-        self.last_error = None;
+        let Some(vpn) = self.vpn(id).cloned() else {
+            self.conns.remove(id);
+            return;
+        };
+        self.errors.remove(id);
         if vpn.sso {
-            self.saml_retried = false;
+            self.conn(id).saml_retried = false;
             return self.start_saml(target, &vpn);
         }
-        self.status = Status::SigningIn(id.to_string());
+        self.conn(id).phase = Phase::SigningIn;
         let saved = || {
             let password = (!vpn.username.is_empty() && vpn.save_login).then(|| vpn.saved_password()).flatten()?;
             Some(PasswordLogin { username: vpn.username.clone(), password, typed: false })
@@ -603,8 +690,10 @@ impl App {
 
     fn start_saml(&mut self, target: &Target, vpn: &Vpn) {
         let id = vpn.id.as_str();
-        self.attempt += 1;
-        self.status = Status::SigningIn(id.to_string());
+        let attempt = self.next_seq();
+        let c = self.conn(id);
+        c.attempt = attempt;
+        c.phase = Phase::SigningIn;
         self.ensure_auth_window(target, vpn);
 
         let webview = &self.auth[id].webview;
@@ -618,8 +707,8 @@ impl App {
         // intercept; gateways that just set the cookie are caught by polling.
         let _ = webview.load_url(&format!("{}/remote/saml/start?redirect=1", vpn.base_url()));
 
-        self.later(Duration::from_millis(800), UserEvent::AuthCheck(id.to_string(), Some(self.attempt)));
-        self.later(Duration::from_secs(4), UserEvent::AuthReveal(id.to_string(), self.attempt));
+        self.later(Duration::from_millis(800), UserEvent::AuthCheck(id.to_string(), Some(attempt)));
+        self.later(Duration::from_secs(4), UserEvent::AuthReveal(id.to_string(), attempt));
         self.refresh();
     }
 
@@ -629,20 +718,23 @@ impl App {
     /// straight through; restart once, then give up.
     fn saml_failed(&mut self, target: &Target, id: &str) {
         let Some(vpn) = self.vpn(id).cloned() else { return };
-        if !self.saml_retried {
-            self.saml_retried = true;
-            self.push_log("FortiBar: the gateway didn't issue a session after sign-in; trying again".to_string());
+        let c = self.conn(id);
+        if !c.saml_retried {
+            c.saml_retried = true;
+            self.push_log(id, "FortiBar: the gateway didn't issue a session after sign-in; trying again".to_string());
             return self.start_saml(target, &vpn);
         }
+        let auto = std::mem::take(&mut c.reconnecting);
         if let Some(a) = self.auth.get(id) {
             a.window.set_visible(false);
         }
-        self.status = Status::Idle;
-        if self.reconnecting.take().as_deref() == Some(id) {
-            self.last_error = Some(format!("The gateway didn't accept the sign-in to {}.", vpn.name));
+        if auto {
+            self.set_error(id, format!("The gateway didn't accept the sign-in to {}.", vpn.name));
             self.schedule_reconnect(id);
         } else {
+            self.conns.remove(id);
             self.fail(
+                id,
                 &format!("Couldn't sign in to {}", vpn.name),
                 "Microsoft sign-in finished, but the gateway didn't accept it. Try connecting again.",
             );
@@ -739,47 +831,58 @@ impl App {
     }
 
     fn start_tunnel(&mut self, vpn: &Vpn, auth: Auth, password_login: Option<PasswordLogin>) {
+        let id = vpn.id.as_str();
         if !config::tunnel_program().exists() {
-            self.status = Status::Idle;
+            self.conns.remove(id);
             #[cfg(target_os = "macos")]
-            self.fail("FortiBar isn't set up yet", "Run ./setup.sh in the FortiBar project folder once, then try again.");
+            self.fail(id, "FortiBar isn't set up yet", "Run ./setup.sh in the FortiBar project folder once, then try again.");
             #[cfg(windows)]
             self.fail(
+                id,
                 "openconnect is missing",
                 "The openconnect folder should sit next to FortiBar.exe. Re-extract the FortiBar zip.",
             );
             return;
         }
-        self.session += 1;
-        self.pending_cert = None;
-        self.sudo_failed = false;
-        self.auth_failed = false;
-        self.password_login = password_login;
+        let session = self.next_seq();
+        let c = self.conn(id);
+        c.pending_cert = None;
+        c.sudo_failed = false;
+        c.auth_failed = false;
+        c.password_login = password_login;
         // Keep the log across automatic reconnects, so it still shows why
         // the tunnel dropped.
-        if self.reconnecting.is_none() {
-            self.log.clear();
+        let keep_log = c.reconnecting;
+        if !keep_log {
+            self.logs.remove(id);
         }
-        match Tunnel::start(vpn, &auth, self.session, self.proxy.clone()) {
+        match Tunnel::start(vpn, &auth, session, self.proxy.clone()) {
             Ok(t) => {
-                self.tunnel = Some(t);
-                self.status = Status::Connecting(vpn.id.clone());
+                let c = self.conn(id);
+                c.tunnel = Some(t);
+                c.phase = Phase::Connecting;
             }
             Err(e) => {
-                self.status = Status::Idle;
-                self.fail("Couldn't start the VPN", &e.to_string());
+                self.conns.remove(id);
+                self.fail(id, "Couldn't start the VPN", &e.to_string());
             }
         }
     }
 
     // ---- events -----------------------------------------------------------
 
+    /// Whether `id` is still signing in with SSO attempt `attempt`.
+    fn signing_in(&self, id: &str, attempt: Option<u64>) -> bool {
+        self.conns
+            .get(id)
+            .is_some_and(|c| c.phase == Phase::SigningIn && attempt.is_none_or(|a| a == c.attempt))
+    }
+
     fn on_event(&mut self, target: &Target, event: UserEvent) {
         match event {
             UserEvent::Menu(_) => {}
             UserEvent::AuthCheck(id, attempt) => {
-                let signing_in = matches!(&self.status, Status::SigningIn(s) if *s == id);
-                if !signing_in || attempt.is_some_and(|a| a != self.attempt) {
+                if !self.signing_in(&id, attempt) {
                     return;
                 }
                 let Some(vpn) = self.vpn(&id).cloned() else { return };
@@ -792,8 +895,7 @@ impl App {
                 }
             }
             UserEvent::AuthSamlId(id, saml_id) => {
-                let signing_in = matches!(&self.status, Status::SigningIn(s) if *s == id);
-                let Some(vpn) = self.vpn(&id).filter(|_| signing_in).cloned() else { return };
+                let Some(vpn) = self.vpn(&id).filter(|_| self.signing_in(&id, None)).cloned() else { return };
                 let safe = saml_id.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
                 if saml_id.is_empty() || !safe {
                     return self.saml_failed(target, &id);
@@ -802,11 +904,11 @@ impl App {
                 // picks it up, and AuthFailed fires if it never comes.
                 let url = format!("{}/remote/saml/auth_id?id={saml_id}", vpn.base_url());
                 let _ = self.auth[&id].webview.load_url(&url);
-                self.later(SAML_EXCHANGE_TIMEOUT, UserEvent::AuthFailed(id, self.attempt));
+                let attempt = self.conns[&id].attempt;
+                self.later(SAML_EXCHANGE_TIMEOUT, UserEvent::AuthFailed(id, attempt));
             }
             UserEvent::AuthFailed(id, attempt) => {
-                let signing_in = matches!(&self.status, Status::SigningIn(s) if *s == id);
-                if !signing_in || attempt != self.attempt {
+                if !self.signing_in(&id, Some(attempt)) {
                     return;
                 }
                 let Some(vpn) = self.vpn(&id).cloned() else { return };
@@ -819,8 +921,7 @@ impl App {
                 self.saml_failed(target, &id);
             }
             UserEvent::AuthReveal(id, attempt) => {
-                let signing_in = matches!(&self.status, Status::SigningIn(s) if *s == id);
-                if signing_in && attempt == self.attempt {
+                if self.signing_in(&id, Some(attempt)) {
                     if let Some(a) = self.auth.get(&id) {
                         a.window.set_visible(true);
                         a.window.set_focus();
@@ -828,7 +929,7 @@ impl App {
                 }
             }
             UserEvent::Form(body) => self.on_form(body),
-            UserEvent::Login(body) => self.on_login(body),
+            UserEvent::Login(id, body) => self.on_login(&id, body),
             UserEvent::TunnelLine(session, line) => self.on_tunnel_line(session, line),
             UserEvent::TunnelExited(session, code) => self.on_tunnel_exit(target, session, code),
             UserEvent::Reconnect(id, token) => self.on_reconnect(target, id, token),
@@ -840,39 +941,41 @@ impl App {
     }
 
     fn on_tunnel_line(&mut self, session: u64, line: String) {
-        if self.tunnel.as_ref().map(|t| t.session) != Some(session) {
-            return;
-        }
+        let Some(id) = self.session_vpn(session) else { return };
         // openfortivpn / openconnect respectively.
-        if line.contains("Tunnel is up and running") || line.contains("Configured as ") {
-            if let Status::Connecting(id) = &self.status {
-                let id = id.clone();
-                // A typed password just proved right; keep it if asked to.
-                if let (Some(login), Some(vpn)) = (self.password_login.take(), self.vpn(&id)) {
-                    if login.typed && vpn.save_login {
-                        vpn.save_password(&login.password);
-                    }
+        if (line.contains("Tunnel is up and running") || line.contains("Configured as "))
+            && self.phase(&id) == Some(Phase::Connecting)
+        {
+            let name = self.vpn_name(&id);
+            let vpn = self.vpn(&id).cloned();
+            let proxy = self.proxy.clone();
+            let c = self.conn(&id);
+            // A typed password just proved right; keep it if asked to.
+            if let (Some(login), Some(vpn)) = (c.password_login.take(), &vpn) {
+                if login.typed && vpn.save_login {
+                    vpn.save_password(&login.password);
                 }
-                match self.reconnecting.take() {
-                    Some(_) => notify("VPN reconnected", &self.vpn_name(&id)),
-                    None => notify("VPN connected", &self.vpn_name(&id)),
-                }
-                self.last_error = None;
-                self.connected_at = Some(Instant::now());
-                let host = self.vpn(&id).map(|v| v.keepalive_host.clone()).unwrap_or_default();
-                if let (false, Some(t)) = (host.is_empty(), &self.tunnel) {
-                    t.keep_alive(host, self.proxy.clone());
-                }
-                self.status = Status::Connected(id);
-                self.refresh();
             }
+            match std::mem::take(&mut c.reconnecting) {
+                true => notify("VPN reconnected", &name),
+                false => notify("VPN connected", &name),
+            }
+            c.connected_at = Some(Instant::now());
+            c.phase = Phase::Connected;
+            let host = vpn.map(|v| v.keepalive_host).unwrap_or_default();
+            if let (false, Some(t)) = (host.is_empty(), &c.tunnel) {
+                t.keep_alive(host, proxy);
+            }
+            self.errors.remove(&id);
+            self.refresh();
         }
+        let c = self.conn(&id);
         if line.contains("a password is required") || line.contains("a terminal is required") {
-            self.sudo_failed = true;
+            c.sudo_failed = true;
         }
         // openfortivpn / openconnect when the gateway refuses the credentials.
         if line.contains("Could not authenticate to gateway") || line.contains("Invalid credentials") {
-            self.auth_failed = true;
+            c.auth_failed = true;
         }
         // Both tools print the flag to add when the gateway certificate isn't
         // trusted: openfortivpn --trusted-cert <hex>, openconnect --servercert <pin>.
@@ -880,32 +983,26 @@ impl App {
         if let Some(rest) = suggestion {
             let digest = rest.trim_start_matches([' ', '=']).split_whitespace().next().unwrap_or("");
             if config::valid_cert(digest) {
-                self.pending_cert = Some(digest.to_string());
+                c.pending_cert = Some(digest.to_string());
             }
         }
-        self.push_log(line);
+        self.push_log(&id, line);
     }
 
     fn on_tunnel_exit(&mut self, target: &Target, session: u64, code: Option<i32>) {
-        if self.tunnel.as_ref().map(|t| t.session) != Some(session) {
-            return;
-        }
-        let tunnel = self.tunnel.take().unwrap();
-        let name = self.vpn_name(&tunnel.vpn_id);
-        let prev = std::mem::replace(&mut self.status, Status::Idle);
-        let password_login = self.password_login.take();
-        let password_vpn = self.vpn(&tunnel.vpn_id).filter(|v| !v.sso).cloned();
-        let pending_cert = self.pending_cert.take();
-        let next_vpn = self.next_vpn.take();
+        let Some(id) = self.session_vpn(session) else { return };
+        let mut c = self.conns.remove(&id).unwrap();
+        let name = self.vpn_name(&id);
+        let password_vpn = self.vpn(&id).filter(|v| !v.sso).cloned();
         // Set when this tunnel was itself an automatic reconnect attempt.
-        let auto_attempt = self.reconnecting.take() == Some(tunnel.vpn_id.clone());
-        let auto_reconnect = self.vpn(&tunnel.vpn_id).is_some_and(|v| v.auto_reconnect);
-        let uptime = self.connected_at.take().map(|t| t.elapsed());
+        let auto_attempt = c.reconnecting;
+        let auto_reconnect = self.vpn(&id).is_some_and(|v| v.auto_reconnect);
+        let uptime = c.connected_at.take().map(|t| t.elapsed());
 
         // Only offer to trust the certificate if the user is still waiting
-        // for this VPN, not after they disconnected or switched away.
-        if let (Some(digest), Status::Connecting(_)) = (pending_cert, &prev) {
-            let pinned = self.vpn(&tunnel.vpn_id).map(|v| v.trusted_cert.clone()).unwrap_or_default();
+        // for this VPN, not after they disconnected.
+        if let (Some(digest), Phase::Connecting) = (c.pending_cert.take(), c.phase) {
+            let pinned = self.vpn(&id).map(|v| v.trusted_cert.clone()).unwrap_or_default();
             let os = if cfg!(windows) { "Windows" } else { "macOS" };
             // A pinned certificate that changed is what someone intercepting
             // the connection would cause, so it gets a warning, not the usual question.
@@ -928,65 +1025,63 @@ impl App {
                 )
             };
             if trusted {
-                if let Some(v) = self.vpns.iter_mut().find(|v| v.id == tunnel.vpn_id) {
+                if let Some(v) = self.vpns.iter_mut().find(|v| v.id == id) {
                     v.trusted_cert = digest;
                 }
                 self.save_vpns();
-                self.start_auth_with(target, &tunnel.vpn_id, password_login);
+                self.start_auth_with(target, &id, c.password_login.take());
             } else {
-                self.last_error = Some(format!("The certificate for {name} wasn't trusted."));
+                self.set_error(&id, format!("The certificate for {name} wasn't trusted."));
             }
-        } else if let (true, Status::Connecting(_), Some(vpn)) = (self.auth_failed, &prev, &password_vpn) {
+        } else if let (true, Phase::Connecting, Some(vpn)) = (c.auth_failed, c.phase, &password_vpn) {
             // Wrong password: drop any saved one and ask again.
-            self.retries = 0;
             vpn.forget_password();
-            self.status = Status::SigningIn(vpn.id.clone());
-            self.last_error = Some("The gateway rejected the username or password.".to_string());
+            self.conns.insert(id.clone(), Conn::new(Phase::SigningIn));
+            self.set_error(&id, "The gateway rejected the username or password.".to_string());
             self.open_login(target, vpn, "The gateway rejected the username or password.");
         } else {
-            match prev {
-                Status::Disconnecting(_) => match next_vpn {
-                    Some(next) => self.start_auth(target, &next),
-                    None => notify("VPN disconnected", &name),
+            // Carried over when it's going to try again by itself.
+            let retry = |retries: u32| Conn { retries, ..Conn::new(Phase::Reconnecting) };
+            match c.phase {
+                Phase::Disconnecting => match c.restart {
+                    true => self.start_auth(target, &id),
+                    false => notify("VPN disconnected", &name),
                 },
-                Status::Connected(_) => {
-                    self.last_error = Some(format!("The connection to {name} dropped."));
+                Phase::Connected => {
+                    self.set_error(&id, format!("The connection to {name} dropped."));
                     if !auto_reconnect {
                         notify("VPN connection dropped", &name);
                     } else {
                         // Up for a while: a fresh drop, not the same one again.
-                        if uptime.is_some_and(|u| u >= STABLE_AFTER) {
-                            self.retries = 0;
-                        }
-                        self.schedule_reconnect(&tunnel.vpn_id);
+                        let stable = uptime.is_some_and(|u| u >= STABLE_AFTER);
+                        self.conns.insert(id.clone(), retry(if stable { 0 } else { c.retries }));
+                        self.schedule_reconnect(&id);
                     }
                 }
-                _ if self.sudo_failed => {
-                    self.stop_reconnecting();
-                    self.fail(
-                        "FortiBar needs setup",
-                        "sudo asked for a password. Run ./setup.sh in the FortiBar project folder to install the helper rule.",
-                    )
-                }
+                _ if c.sudo_failed => self.fail(
+                    &id,
+                    "FortiBar needs setup",
+                    "sudo asked for a password. Run ./setup.sh in the FortiBar project folder to install the helper rule.",
+                ),
                 // An automatic attempt failed (e.g. the network isn't back
                 // yet): try again later instead of showing an alert.
-                _ if auto_attempt && auto_reconnect => self.schedule_reconnect(&tunnel.vpn_id),
+                _ if auto_attempt && auto_reconnect => {
+                    self.conns.insert(id.clone(), retry(c.retries));
+                    self.schedule_reconnect(&id);
+                }
                 _ => {
-                    self.stop_reconnecting();
-                    let errors: Vec<&str> = self
-                        .log
-                        .iter()
-                        .filter(|l| l.starts_with("ERROR") || l.contains("rror"))
-                        .map(String::as_str)
-                        .collect();
+                    let log: Vec<&str> =
+                        self.logs.get(&id).map(|l| l.iter().map(String::as_str).collect()).unwrap_or_default();
+                    let errors: Vec<&str> =
+                        log.iter().copied().filter(|l| l.starts_with("ERROR") || l.contains("rror")).collect();
                     let tail: Vec<&str> = if errors.is_empty() {
-                        self.log.iter().rev().take(6).rev().map(String::as_str).collect()
+                        log.iter().rev().take(6).rev().copied().collect()
                     } else {
                         errors.into_iter().rev().take(6).rev().collect()
                     };
                     let code = code.map_or("signal".to_string(), |c| c.to_string());
                     let tail = tail.join("\n");
-                    self.fail(&format!("Couldn't connect to {name} (exit {code})"), &tail);
+                    self.fail(&id, &format!("Couldn't connect to {name} (exit {code})"), &tail);
                 }
             }
         }
@@ -1118,7 +1213,7 @@ impl App {
     // ---- password prompt ------------------------------------------------
 
     fn open_login(&mut self, target: &Target, vpn: &Vpn, error: &str) {
-        self.login = None;
+        self.login.remove(&vpn.id);
         let window = WindowBuilder::new()
             .with_title(format!("Connect – {}", vpn.name))
             .with_inner_size(LogicalSize::new(440.0, 280.0))
@@ -1132,25 +1227,25 @@ impl App {
             serde_json::json!({ "name": vpn.name, "username": vpn.username, "save": vpn.save_login, "error": error })
         );
         let proxy = self.proxy.clone();
+        let id = vpn.id.clone();
         let webview = WebViewBuilder::new()
             .with_initialization_script(&init)
             .with_html(include_str!("login.html"))
             .with_ipc_handler(move |req| {
-                let _ = proxy.send_event(UserEvent::Login(req.body().clone()));
+                let _ = proxy.send_event(UserEvent::Login(id.clone(), req.body().clone()));
             })
             .build(&window)
             .expect("create login webview");
         window.set_focus();
-        self.login = Some((vpn.id.clone(), window, webview));
+        self.login.insert(vpn.id.clone(), (window, webview));
     }
 
-    fn on_login(&mut self, body: String) {
+    fn on_login(&mut self, id: &str, body: String) {
         let Ok(msg) = serde_json::from_str::<serde_json::Value>(&body) else { return };
         if msg["action"].as_str() != Some("connect") {
-            return self.cancel_login();
+            return self.cancel_login(id);
         }
-        let Some((id, _, webview)) = &self.login else { return };
-        let id = id.clone();
+        let Some((_, webview)) = self.login.get(id) else { return };
         let show_error = |text: &str| {
             let _ = webview.evaluate_script(&format!("showError({})", serde_json::to_string(text).unwrap()));
         };
@@ -1162,11 +1257,10 @@ impl App {
         if !config::valid_password(&password) {
             return show_error("Enter a password (at most 256 characters).");
         }
-        if !matches!(&self.status, Status::SigningIn(s) if *s == id) {
-            self.login = None;
+        self.login.remove(id);
+        if self.phase(id) != Some(Phase::SigningIn) {
             return;
         }
-        self.login = None;
 
         // Remember a changed username; a password saved for the old one is stale.
         let Some(vpn) = self.vpns.iter_mut().find(|v| v.id == id) else { return };
@@ -1175,7 +1269,7 @@ impl App {
             vpn.username = username.clone();
             self.save_vpns();
         }
-        let vpn = self.vpn(&id).cloned().unwrap();
+        let vpn = self.vpn(id).cloned().unwrap();
         let auth = Auth::Password { username: username.clone(), password: password.clone() };
         self.start_tunnel(&vpn, auth, Some(PasswordLogin { username, password, typed: true }));
         self.refresh();
@@ -1186,69 +1280,93 @@ impl App {
     // ---- AI agents (MCP) ------------------------------------------------
 
     /// Shows an alert and keeps its text for get_status.
-    fn fail(&mut self, title: &str, message: &str) {
-        self.last_error = Some(format!("{title}: {message}"));
+    fn fail(&mut self, id: &str, title: &str, message: &str) {
+        self.set_error(id, format!("{title}: {message}"));
         alert(title, message);
+    }
+
+    /// A VPN by id or name (case-insensitive).
+    fn find_vpn(&self, name: &str) -> Option<&Vpn> {
+        self.vpn(name).or_else(|| self.vpns.iter().find(|v| v.name.eq_ignore_ascii_case(name)))
+    }
+
+    fn no_such_vpn(&self, name: &str) -> Value {
+        let names: Vec<&str> = self.vpns.iter().map(|v| v.name.as_str()).collect();
+        let error = match names.is_empty() {
+            true => format!("There's no VPN called “{name}”. No VPNs are set up yet."),
+            false => format!("There's no VPN called “{name}”. The VPNs are: {}.", names.join(", ")),
+        };
+        json!({ "error": error })
     }
 
     fn on_control(&mut self, target: &Target, command: Command) -> Value {
         match command {
             Command::Status => {}
-            Command::Logs(n) => {
-                let skip = self.log.len().saturating_sub(n);
-                let lines: Vec<&String> = self.log.iter().skip(skip).collect();
+            Command::Logs(n, name) => {
+                let lines: Vec<String> = match name {
+                    Some(name) => {
+                        let Some(vpn) = self.find_vpn(&name) else { return self.no_such_vpn(&name) };
+                        let log = self.logs.get(&vpn.id);
+                        let skip = log.map_or(0, |l| l.len().saturating_sub(n));
+                        log.into_iter().flatten().skip(skip).cloned().collect()
+                    }
+                    None => {
+                        let all: Vec<String> = self.log_text().lines().map(String::from).collect();
+                        let skip = all.len().saturating_sub(n);
+                        all.into_iter().skip(skip).collect()
+                    }
+                };
                 return json!({ "lines": lines, "status": self.status_json() });
             }
             Command::Connect(name) => {
-                let found = self.vpn(&name).or_else(|| self.vpns.iter().find(|v| v.name.eq_ignore_ascii_case(&name)));
-                let Some(vpn) = found.cloned() else {
-                    let names: Vec<&str> = self.vpns.iter().map(|v| v.name.as_str()).collect();
-                    let error = match names.is_empty() {
-                        true => format!("There's no VPN called “{name}”. No VPNs are set up yet."),
-                        false => format!("There's no VPN called “{name}”. The VPNs are: {}.", names.join(", ")),
-                    };
-                    return json!({ "error": error });
-                };
-                // Unlike the menu, asking again for the VPN that's already
-                // up (or coming up) leaves it alone instead of toggling it off.
-                let active = self.active_vpn() == Some(vpn.id.as_str());
+                let Some(vpn) = self.find_vpn(&name).cloned() else { return self.no_such_vpn(&name) };
+                // Unlike the menu, asking again for a VPN that's already up
+                // (or coming up) leaves it alone instead of toggling it off.
+                // Other VPNs stay connected.
+                let active = self.phase(&vpn.id).is_some_and(|p| p != Phase::Disconnecting);
                 if !active {
                     self.connect(target, vpn.id.clone());
                     self.refresh();
                 }
                 return json!({ "target": { "id": vpn.id, "name": vpn.name }, "status": self.status_json() });
             }
-            Command::Disconnect => {
-                if !matches!(self.status, Status::Idle) {
-                    self.disconnect();
-                    self.refresh();
+            Command::Disconnect(name) => {
+                match name {
+                    Some(name) => {
+                        let Some(vpn) = self.find_vpn(&name).cloned() else { return self.no_such_vpn(&name) };
+                        self.disconnect(&vpn.id);
+                    }
+                    None => self.disconnect_all(),
                 }
+                self.refresh();
             }
         }
         json!({ "status": self.status_json() })
     }
 
+    fn state_name(phase: Option<Phase>) -> &'static str {
+        match phase {
+            None => "disconnected",
+            Some(Phase::SigningIn) => "signing_in",
+            Some(Phase::Connecting) => "connecting",
+            Some(Phase::Connected) => "connected",
+            Some(Phase::Disconnecting) => "disconnecting",
+            Some(Phase::Reconnecting) => "reconnecting",
+        }
+    }
+
+    /// A sign-in or password window is up and only the user can finish it.
+    fn waiting_for_user(&self, id: &str) -> bool {
+        self.phase(id) == Some(Phase::SigningIn)
+            && (self.login.contains_key(id) || self.auth.get(id).is_some_and(|a| a.window.is_visible()))
+    }
+
     fn status_json(&self) -> Value {
-        let (state, id) = match &self.status {
-            Status::Idle => ("disconnected", None),
-            Status::SigningIn(id) => ("signing_in", Some(id)),
-            Status::Connecting(id) => ("connecting", Some(id)),
-            Status::Connected(id) => ("connected", Some(id)),
-            Status::Disconnecting(id) => ("disconnecting", Some(id)),
-            Status::Reconnecting(id) => ("reconnecting", Some(id)),
-        };
-        // A sign-in or password window is up and only the user can finish it.
-        let waiting_for_user = match &self.status {
-            Status::SigningIn(id) => {
-                self.login.as_ref().is_some_and(|(l, ..)| l == id)
-                    || self.auth.get(id).is_some_and(|a| a.window.is_visible())
-            }
-            _ => false,
-        };
         let vpns: Vec<Value> = self
             .vpns
             .iter()
             .map(|v| {
+                let c = self.conns.get(&v.id);
                 json!({
                     "id": v.id,
                     "name": v.name,
@@ -1257,17 +1375,28 @@ impl App {
                     "login": if v.sso { "microsoft_sso" } else { "password" },
                     "keepalive_host": v.keepalive_host,
                     "auto_reconnect": v.auto_reconnect,
+                    "state": Self::state_name(c.map(|c| c.phase)),
+                    "waiting_for_user": self.waiting_for_user(&v.id),
+                    "last_error": self.errors.get(&v.id),
+                    // Automatic attempts so far while reconnecting.
+                    "reconnect_attempt": c.filter(|c| c.reconnecting || c.phase == Phase::Reconnecting).map(|c| c.retries),
                 })
             })
             .collect();
+        let ids = self.conn_ids();
+        let connected: Vec<Value> = ids
+            .iter()
+            .filter(|id| self.phase(id) == Some(Phase::Connected))
+            .map(|id| json!({ "id": id, "name": self.vpn_name(id) }))
+            .collect();
+        // Overall: connected if any VPN is, otherwise whatever is in progress.
+        let order = [Phase::Connected, Phase::SigningIn, Phase::Connecting, Phase::Reconnecting, Phase::Disconnecting];
+        let overall = order.into_iter().find(|p| ids.iter().any(|id| self.phase(id) == Some(*p)));
         json!({
-            "state": state,
-            "vpn": id.map(|id| json!({ "id": id, "name": self.vpn_name(id) })),
-            "waiting_for_user": waiting_for_user,
-            "last_error": self.last_error,
-            // Automatic attempts so far while reconnecting.
-            "reconnect_attempt": (self.reconnecting.is_some() || matches!(self.status, Status::Reconnecting(_)))
-                .then_some(self.retries),
+            "state": Self::state_name(overall),
+            "connected": connected,
+            "waiting_for_user": ids.iter().any(|id| self.waiting_for_user(id)),
+            "last_error": self.last_error_vpn.as_ref().and_then(|id| self.errors.get(id)),
             "vpns": vpns,
         })
     }

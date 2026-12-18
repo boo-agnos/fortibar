@@ -23,7 +23,9 @@ PATH=/usr/bin:/bin:/usr/sbin:/sbin
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
 OFV="$DIR/openfortivpn"
-DNS_KEY="State:/Network/Service/fortibar/DNS"
+# One resolver per helper, so several tunnels can each wire in their own DNS.
+DNS_PREFIX="State:/Network/Service/fortibar"
+DNS_KEY="$DNS_PREFIX-$$/DNS"
 
 GW="${1:-}"
 CERT="${2:-}"
@@ -124,6 +126,36 @@ set_dns() {
 	killall -HUP mDNSResponder 2>/dev/null
 }
 
+# Routes the gateway pushed that another tunnel already had ("File exists"),
+# so the kernel kept that tunnel's. Another VPN on the same gateway often
+# pushes the same shared ranges. If that tunnel closes, its routes go with
+# it, so this one adds them through its own interface. Runs until the tunnel
+# exits. Arguments: our interface, then the destinations.
+watch_shared_routes() {
+	local iface="$1" d mask cur entries=()
+	shift
+	for d in "$@"; do
+		# The kernel's existing route says what the mask was.
+		mask="$(route -n get "$d" 2>/dev/null | awk '/mask:/ {print $2}')"
+		[[ "$mask" =~ ^[0-9.]+$ ]] || mask=""
+		entries+=("$d/$mask")
+	done
+	echo "Routes: watching ${#entries[@]} that were already in place, in case the tunnel that has them closes"
+	while sleep 5 && kill -0 "$OFV_PID" 2>/dev/null; do
+		for d in "${entries[@]}"; do
+			mask="${d#*/}"
+			d="${d%%/*}"
+			cur="$(route -n get "$d" 2>/dev/null | awk '/interface:/ {print $2}')"
+			[[ "$cur" == ppp* ]] && continue
+			if [[ -n "$mask" ]]; then
+				route -n add -net "$d" -netmask "$mask" -interface "$iface" >/dev/null 2>&1
+			else
+				route -n add -host "$d" -interface "$iface" >/dev/null 2>&1
+			fi && echo "Routes: $d now goes through $iface (the tunnel that had it closed)"
+		done
+	done
+}
+
 clear_dns() {
 	printf 'remove %s\n' "$DNS_KEY" | scutil
 	dscacheutil -flushcache 2>/dev/null
@@ -157,8 +189,20 @@ cleanup() {
 trap on_stop TERM INT HUP
 trap cleanup EXIT
 
-# A resolver left behind by a helper that was killed outright.
-clear_dns >/dev/null 2>&1
+# Resolvers left behind by helpers that were killed outright: the one older
+# builds used, and any whose helper is no longer running.
+clear_stale_dns() {
+	local key pid
+	printf 'remove %s/DNS\n' "$DNS_PREFIX" | scutil
+	while read -r key; do
+		pid="${key#"$DNS_PREFIX"-}"
+		pid="${pid%/DNS}"
+		[[ "$pid" =~ ^[0-9]+$ ]] || continue
+		ps -p "$pid" -o command= 2>/dev/null | grep -q fortivpn-helper && continue
+		printf 'remove %s\n' "$key" | scutil
+	done < <(printf 'list %s-[0-9]*/DNS\n' "$DNS_PREFIX" | scutil | awk '{print $NF}')
+}
+clear_stale_dns >/dev/null 2>&1
 
 # The app holds our stdin open while it wants the tunnel up. EOF means it
 # disconnected, quit or crashed: stop, rather than leave a tunnel running
@@ -177,12 +221,22 @@ OFV_PID=$!
 (
 	# Keep handling DNS even if the app went away and stdout is closed.
 	trap '' PIPE
-	addresses=""
+	addresses="" iface="" d=""
+	shared=()
 	while IFS= read -r line; do
 		echo "$line" 2>/dev/null
 		case "$line" in
 			*"Got addresses:"*) addresses="$line" ;;
-			*"Tunnel is up and running."*) [[ -n "$addresses" ]] && set_dns "$addresses" ;;
+			*"Interface ppp"*" is UP."*)
+				iface="$(sed -n 's/.*Interface \(ppp[0-9]*\) is UP.*/\1/p' <<<"$line")" ;;
+			# /sbin/route, run by openfortivpn: "add net 10.1.2.0: gateway ppp1: File exists"
+			"add net "*": File exists" | "add host "*": File exists")
+				d="${line#add * }"
+				d="${d%%:*}"
+				[[ "$d" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ && " ${shared[*]} " != *" $d "* ]] && shared+=("$d") ;;
+			*"Tunnel is up and running."*)
+				[[ -n "$addresses" ]] && set_dns "$addresses"
+				[[ -n "$iface" && ${#shared[@]} -gt 0 ]] && watch_shared_routes "$iface" "${shared[@]}" & ;;
 		esac
 	done <"$FIFO"
 ) &
