@@ -301,6 +301,13 @@ OFV_PID=$!
 					shared+=("$d")
 					seen="$seen$d "
 				fi ;;
+			# A pushed route added through our interface: "add net 10.1.2.0: gateway ppp1".
+			# openfortivpn only prints "Registering route" with -v, so count these too.
+			"add net "*": gateway ppp"* | "add host "*": gateway ppp"*)
+				d="${line#add * }"
+				d="${d%%:*}"
+				routes=$((routes + 1))
+				[[ "$d" == 0.0.0.0 || "$d" == 128.0.0.0 ]] && full=1 ;;
 			*"Tunnel is up and running."*)
 				[[ -n "$iface" ]] && printf '%s %s\n' "$GW" "$iface" >"$STATE_DIR/$$"
 				# With no pushed routes, openfortivpn makes the tunnel the default route.
